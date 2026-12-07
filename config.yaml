@@ -1,0 +1,189 @@
+﻿email:
+  alias_type: random
+  api_base: https://commandor.my.id
+  api_key: tmk_QL2xrfj7ts0EeRaRXsim6u4iD_RK_TDp3LpcCJhHN_c
+  domain: commandor.my.id
+  otp_poll_interval: 5
+  otp_wait_timeout: 180
+  provider: rotation
+  # Domains GoLogin answered with 403 EMAIL_REJECTED. Written at runtime so a
+  # blocked domain is never handed out twice.
+  rejected_domains_file: storage/rejected_email_domains.txt
+  # Real-domain aliases: Cloudflare Email Routing forwards *@commandor.my.id
+  # to this verified mail.tm mailbox, which the farm polls for OTPs.
+  forward:
+    domain: commandor.my.id
+    api_base: https://api.mail.tm
+    inbox: farm837uvedzq4@euploading.com
+    password: "Pxx18VY7Eufeckn0Jy9v!7"
+gateway:
+  domain: proxy.commandor.my.id
+  host: 0.0.0.0
+  port: 10000
+  socks_port: 1080
+  # Extra live inventory exits appended after a customer's own allocation so
+  # rotating endpoints keep moving (and fail over) when an allocation goes bad.
+  rotation_extra_pool: 100
+gologin:
+  captcha_url: https://captcha.gologin.com/
+  confirm_password_selector: input[name='confirmPassword']
+  email_selector: input[name='email'], input[type='email']
+  otp_selector: input[name='otp'], input[placeholder*='code'], input[placeholder*='OTP']
+  password_selector: input[name='password'], input[type='password']
+  signup_url: https://app.gologin.com/sign_up
+  sitekey_selector: .cf-turnstile[data-sitekey]
+  submit_selector: '#btn-submit, button[type=''submit'']'
+  success_url_contains: app.gologin.com
+  terms_checkbox_selector: input[type='checkbox']
+  turnstile_response_selector: input[name='cf-turnstile-response']
+  turnstile_sitekey: 0x4AAAAAAAQn-wN8S1gi-nJa
+logging:
+  level: INFO
+  retention: 7 days
+  rotation: 10 MB
+panel:
+  admin_pass: 7Ko5zHKFH2PRqYpQqgjVRden8Lo@#9!
+  admin_totp_secret: CNO4DTLZP54PT5254JHDXIKU6C2LTZA5
+  admin_path: /omar
+  admin_user: omar
+  auto_refresh_enabled: true
+  default_bandwidth_mb: 1000.0
+  default_duration_days: 30
+  host: 0.0.0.0
+  mb_per_proxy: 100.0
+  port: 8081
+paths:
+  accounts_file: storage/accounts.json
+  customers_file: storage/customers.json
+  extracted_proxies_file: storage/extracted_proxies.txt
+  inventory_file: storage/inventory.json
+  log_file: storage/farm.log
+  storage_dir: storage
+proxy:
+  file: storage/proxies.txt
+  fallback_files:
+  - storage/working_proxies.txt
+  # Large residential stock. Streamed in on demand and refilled whenever the
+  # live pool runs thin, so a burnt exit never stalls a batch.
+  stock_files:
+  - storage/proxies_floppydata_backup.txt
+  # Country targeting: "US", "GB", ... for a fixed country; null or "random"
+  # for a mixed-country pool. The pool mints fresh A-shape floppydata session
+  # creds from the base accounts stored in storage/base_accounts.txt.
+  target_country: null
+  a_shape:
+    enabled: true
+    sources:
+    - storage/extracted_proxies.txt
+    store_file: storage/base_accounts.txt
+    dead_store_file: storage/dead_bases.txt
+    # Bases that recently answered. Refills draw from this cache first so the
+    # farm stops minting from exhausted (HTTP 402) stock.
+    live_store_file: storage/live_bases.txt
+    countries: [US, GB, DE, FR, CA, AU, NL, ES, IT, SE, PL, JP, BR, IN, MX, TR, VN, SG, ZA, IE, AE, SA, QA, KW, BH, OM]
+    fallback_to_stock: false
+  include_extracted_in_pool: true
+  allow_direct_fallback: false
+  auto_replenish_signup_pool: true
+  min_pool_size: 5
+  max_pool_size: 60
+  ban_seconds: 420
+  preflight_check: false
+  direct_cooldown_sec: 240
+  max_rate_limit_wait_sec: 900
+  health_check_timeout: 10
+  health_check_url: https://api.ipify.org?format=json
+  prefer_resi_for_signup: true
+  max_proxy_bytes: 102005473  # 0.095 GB (stops before 0.100 GB cap to preserve 0.005 GB spare)
+  # Verified low-risk exits (paid/collected provider lists). The scraper
+  # proves each line carries traffic, scores the exit IP, and checks GoLogin's
+  # register endpoint before it is allowed into rotation. A-shape minting only
+  # tops the pool up when this cache is thin.
+  premium_scrape:
+    enabled: true
+    # Empty = do not spend time on public free lists (they verify at ~0%).
+    # Add provider APIs here if you have scrapeable premium endpoints.
+    sources: []
+    seed_files:
+    # Local paid/ISP exits exposed by the operator's proxy shims.  These are
+    # the only lines that currently pass both the live and GoLogin probes.
+    - storage/premium_seeds.txt
+    - D:/Unigram/working_proxies.txt
+    - D:/Unigram/PROXY_ALIVE.txt
+    - D:/Unigram/PROXY_ALIVE (2).txt
+    - D:/Unigram/proxies_farmed.txt
+    - D:/Unigram/Private Proxies By @roha_uss.txt
+    - D:/Unigram/valid_proxies_20261114_180717.txt
+    # Paid lists are trusted after the hard live check.  Trusted seeds also
+    # bypass ip-api's hosting/risk filter: Hola P2P exits are routinely
+    # labelled "hosting" there even though GoLogin accepts them.  A real
+    # signup has already succeeded through these exits.
+    trusted_seed_files:
+    - storage/premium_seeds.txt
+    # The collected free lists verify at ~0% and cost ~6 minutes per batch;
+    # skip them and probe only the paid seed file.
+    trusted_only: true
+    # Never fall back to the exhausted A-shape/floppydata base store.
+    exclusive: true
+    output_file: storage/premium_proxies.txt
+    meta_file: storage/premium_proxies.json
+    # Re-probe the live exits hourly.  This is only an ipify check; trusted
+    # seeds skip the GoLogin register probe so signup quota is preserved.
+    refresh_seconds: 3600
+    max_candidates: 1200
+    max_keep: 250
+    concurrency: 100
+    timeout: 15
+    max_latency_ms: 12000
+    max_risk_score: 30
+    allow_hosting: false
+    check_gologin: true
+    # Trusted seeds already passed a real signup; re-probing GoLogin would
+    # spend the exit's small registration quota before the batch reaches it.
+    check_gologin_trusted: false
+  # Last-resort local exit (Cloudflare WARP SOCKS5). Disabled by default;
+  # enabled only if no residential stock is available.
+  warp:
+    enabled: false
+    url: socks5://127.0.0.1:40000
+signup:
+  # GoLogin rejects disposable domains with 403 EMAIL_REJECTED. Each rejection
+  # only burns the address, so retry the same signup with a fresh one.
+  email_retries: 3
+solver:
+  # Do not let a service restart silently begin burning proxies. Batches are
+  # started explicitly after the premium pool has been verified.
+  auto_farm_on_boot: false
+  batch_cooldown_sec: 18
+  concurrency: 3
+  headless: true
+  human_delay_max_ms: 1200
+  human_delay_min_ms: 350
+  max_threads: 5
+  min_threads: 1
+  per_run_limit: 25
+  threads: 3
+telegram:
+  allowed_user_ids:
+  - 8138034145
+  - 8319534224
+  - 7692480318
+  - 8502535485
+  bot_token: 9061053127:AAFtT2Rvq4Y65-SzZJ3ly5I9fvLpGI5e6sk
+  buyer_bot_token: 9205287079:AAGvL2Dbl3XW3KwwU_xMusGjF28yKbVmH7I
+  proxy_bot_token: 9048555405:AAF_Ue-FpRDbEsEF_FsmlIkHO8VgeY7r_Kc
+  notification_chat_id: 8138034145
+turnstile:
+  pass_origin: true
+  solve_timeout: 90
+  solver_base: http://127.0.0.1:6767
+  fallback_endpoints: []
+  primary_retries: 3
+  # Mint the Turnstile token from the host IP and submit it via the proxy.
+  # Set false only for exits Turnstile will not trust.
+  solve_via_proxy: true
+
+
+
+
+

@@ -1,0 +1,14 @@
+{
+  "name": "turnstile-farmer",
+  "version": "1.0.0",
+  "main": "farmer.js",
+  "scripts": {
+    "start": "node farmer.js",
+    "server": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "twitter-api-v2": "^1.17.0",
+    "dotenv": "^16.4.5"
+  }
+}

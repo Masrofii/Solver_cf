@@ -1,0 +1,14 @@
+{
+  "name": "turnstile",
+  "version": "1.0.0",
+  "main": "x.js",
+  "dependencies": {
+    "@playwright/test": "^1.62.1",
+    "express": "^4.18.0",
+    "rebrowser-playwright": "^1.51.1"
+  },
+  "bin": "server.js",
+  "scripts": {
+    "pkg": "pkg . --targets node18-win-x64 --output dist/app.exe"
+  }
+}

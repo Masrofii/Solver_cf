@@ -1,0 +1,54 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime state (never commit; the volume owns this in the cloud)
+storage/accounts.json
+storage/customers.json
+storage/inventory.json
+storage/nodes.json
+storage/retail_users.json
+storage/farm.log
+storage/debug/
+storage/archive_*/
+storage/_*
+storage/*.db
+
+# Node helper
+turnstile-farmer/node_modules/
+deploy/railway/solver/node_modules/
+
+# Local secrets/notes
+.env
+**/.env
+*.log
+rw_project_token.txt
+.railway/
+storage/solver_api_key.txt
+storage/cloudflare_api_token.txt
+
+# Large scraped lists the premium-only deploy does not need
+storage/proxies.txt
+storage/proxies_floppydata_backup.txt
+storage/extracted_proxies.txt
+storage/base_accounts.txt
+storage/dead_bases.txt
+storage/live_bases.txt
+
+# Runtime logs / backups / one-off state
+storage/*.err
+storage/*.out
+storage/*.eml
+storage/*.bak*
+storage/premium_seeds.full.txt
+storage/premium_inventory.*
+storage/premium_probe.json
+storage/premium_proxies.backup.txt
+storage/premium_proxies.pl.txt
+storage/residential_accepted.txt
+storage/hola_unique.json
+storage/mailtm_account.json
+storage/tunnel_url.txt
+test.txt
