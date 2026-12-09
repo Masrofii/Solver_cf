@@ -23,6 +23,8 @@ deploy/railway/solver/node_modules/
 # Local secrets/notes
 .env
 **/.env
+worker.env
+**/worker.env
 *.log
 rw_project_token.txt
 .railway/

@@ -1,0 +1,4 @@
+# Shell scripts and Dockerfiles run inside Linux containers, where CRLF
+# line endings break `set -o pipefail`, shebangs and RUN continuations.
+*.sh text eol=lf
+Dockerfile* text eol=lf
