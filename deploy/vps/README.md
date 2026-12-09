@@ -103,6 +103,37 @@ The worker stores state in the `gologin-storage` Docker volume (`/data/storage`
 inside the container), so rebuilding or recreating containers preserves
 accounts, proxies and logs.
 
+### Backups (the VPS is disposable)
+
+Accounts and extracted proxies sync to the master every ~60s. The worker keeps
+a retry cursor and only advances it after the master accepts the data, so a
+brief master outage does not lose mined accounts.
+
+For a full point-in-time copy of the worker volume:
+
+```powershell
+.venv\Scripts\python.exe deploy\vps\snapshot.py `
+  --host 206.189.153.216 --user admin `
+  --key $env:USERPROFILE\.ssh\gologin_farm_ed25519 --node-id vps1
+```
+
+Snapshots land in `storage/worker_snapshots/`; the newest 10 per node are
+kept. To automate it, register a SYSTEM task that runs every 30 minutes:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\vps\register-snapshot-task.ps1 `
+  -VpsHost 206.189.153.216 -NodeId vps1
+```
+
+Restore into a fresh volume while the containers are stopped:
+
+```bash
+sudo bash deploy/vps/manage.sh down
+sudo docker run --rm -v gologin-storage:/data -v /tmp:/backup \
+  gologin-worker:local tar -xzf /backup/vps1-YYYYmmdd-HHMMSS.tar.gz -C /data
+sudo bash deploy/vps/manage.sh up
+```
+
 ## 4. Upgrade
 
 ```powershell

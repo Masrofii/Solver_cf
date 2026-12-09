@@ -44,6 +44,7 @@ storage/*.err
 storage/*.out
 storage/*.eml
 storage/*.bak*
+storage/worker_snapshots/
 storage/premium_seeds.full.txt
 storage/premium_inventory.*
 storage/premium_probe.json
