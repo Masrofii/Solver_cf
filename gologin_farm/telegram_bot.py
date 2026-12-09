@@ -11,6 +11,7 @@ Inline: Status | Run 1/5/10 | Auto-Farm | Threads | Seller Panel | Stock | Extra
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import pathlib
 import secrets
@@ -87,9 +88,8 @@ from gologin_farm.node_manager import (
 )
 from gologin_farm.storage import (
     count_extracted_proxies,
-    count_failed,
-    count_ok,
     export_csv,
+    load_accounts,
     load_extracted_proxies,
 )
 from gologin_farm.temp_mail import TempMailManager
@@ -161,6 +161,153 @@ def _public_base(cfg: dict) -> str:
         or "https://proxy.commandor.my.id"
     )
     return str(base).rstrip("/")
+
+
+def _parse_ts(value: Any) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_age(minutes: float | None) -> str:
+    if minutes is None:
+        return "never synced"
+    if minutes < 1:
+        return f"{max(1, int(minutes * 60))}s ago"
+    if minutes < 60:
+        return f"{int(minutes)}m ago"
+    if minutes < 1440:
+        return f"{minutes / 60:.1f}h ago"
+    return f"{minutes / 1440:.1f}d ago"
+
+
+def _fresh_nodes(cfg: dict, max_age_minutes: float = 20.0) -> list[dict]:
+    """load_nodes() plus an age annotation and stale detection."""
+    now = time.time()
+    result: list[dict] = []
+    for raw in load_nodes(cfg):
+        node = dict(raw)
+        last = _parse_ts(
+            node.get("last_sync") or node.get("last_checked") or node.get("last_deploy")
+        )
+        age = (now - last) / 60.0 if last else None
+        node["_age_minutes"] = age
+        if node.get("status") == "online" and (age is None or age > max_age_minutes):
+            node["status"] = "stale"
+        result.append(node)
+    return result
+
+
+def _fleet_totals(nodes: list[dict]) -> dict[str, int]:
+    online = [n for n in nodes if n.get("status") == "online"]
+
+    def total(key: str) -> int:
+        value = 0
+        for node in online:
+            try:
+                value += int((node.get("telemetry") or {}).get(key) or 0)
+            except (TypeError, ValueError):
+                continue
+        return value
+
+    return {
+        "nodes": len(nodes),
+        "online": len(online),
+        "threads": total("threads"),
+        "max_threads": total("max_threads") or total("threads"),
+        "active": total("active_workers"),
+        "batch_ok": total("last_batch_ok"),
+        "batch_failed": total("last_batch_failed"),
+    }
+
+
+def _node_line(node: dict) -> str:
+    tel = node.get("telemetry") or {}
+    status = str(node.get("status", "unknown"))
+    icon = {"online": "🟢", "stale": "🟡", "deploying": "🟡"}.get(status, "🔴")
+    nid = html.escape(str(node.get("id", "?")))
+    threads = tel.get("threads", 0)
+    max_threads = tel.get("max_threads") or threads or 0
+    active = tel.get("active_workers", 0)
+    accounts = tel.get("total_accounts", node.get("total_accounts_synced", 0))
+    proxies = tel.get("total_proxies", 0)
+    ok = tel.get("last_batch_ok", 0)
+    failed = tel.get("last_batch_failed", 0)
+    line = (
+        f"{icon} <b>{nid}</b> · <code>{status}</code> · "
+        f"🧵 {threads}/{max_threads}T"
+    )
+    if active:
+        line += f" ({active} active)"
+    line += (
+        f" · 👤 {accounts} · 🎁 {proxies} · ✅ {ok}/{failed} · "
+        f"{_fmt_age(node.get('_age_minutes'))}"
+    )
+    err = str(tel.get("last_error") or "").strip()
+    if err:
+        line += f"\n   ⚠ <i>{html.escape(err[:70])}</i>"
+    return line
+
+
+def _account_rates(cfg: dict) -> dict[str, int]:
+    """Master account totals plus successful signups in the last 60/15 minutes."""
+    now = time.time()
+    cutoff_1h = now - 3600
+    cutoff_15m = now - 900
+    total = ok_total = failed_total = last_hour = last_15m = 0
+    try:
+        accounts = load_accounts(cfg)
+    except Exception as exc:
+        logger.warning(f"status: could not read accounts: {exc}")
+        return {"total": 0, "ok": 0, "failed": 0, "last_hour": 0, "last_15m": 0}
+    for account in accounts:
+        total += 1
+        status = str(account.get("status", "ok")).lower()
+        if status not in ("ok", "success"):
+            if status == "failed":
+                failed_total += 1
+            continue
+        ok_total += 1
+        stamp = _parse_ts(account.get("created_at"))
+        if stamp is None:
+            continue
+        if stamp >= cutoff_1h:
+            last_hour += 1
+            if stamp >= cutoff_15m:
+                last_15m += 1
+    return {
+        "total": total,
+        "ok": ok_total,
+        "failed": failed_total,
+        "last_hour": last_hour,
+        "last_15m": last_15m,
+    }
+
+
+_FLEET_SNAPSHOT: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _fleet_snapshot(cfg: dict, max_age: float = 15.0) -> dict[str, Any]:
+    """Fleet nodes + account rates, cached so the live monitor stays cheap."""
+    now = time.time()
+    cached = _FLEET_SNAPSHOT.get("data")
+    if cached is not None and (now - float(_FLEET_SNAPSHOT.get("ts") or 0)) < max_age:
+        return cached
+    nodes = _fresh_nodes(cfg)
+    live_nodes = [n for n in nodes if n.get("status") in ("online", "deploying")]
+    data = {
+        "nodes": nodes,
+        "live_nodes": live_nodes,
+        "hidden_nodes": len(nodes) - len(live_nodes),
+        "fleet": _fleet_totals(nodes),
+        "rates": _account_rates(cfg),
+    }
+    _FLEET_SNAPSHOT["ts"] = now
+    _FLEET_SNAPSHOT["data"] = data
+    return data
 
 
 
@@ -351,11 +498,19 @@ async def run_bot(cfg: dict, mode: str = "both", custom_token: str | None = None
         else:
             tries_text = "<i>Waiting for first worker to complete…</i>\n"
 
+        snap = _fleet_snapshot(cfg)
+        fleet = snap["fleet"]
+        rates = snap["rates"]
+
         text = (
             f"⚡ <b>GoLogin Farm Live Monitor</b> [{status_emoji} <b>{status_title}</b>]\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🧵 <b>Threads:</b> <code>{runner.threads}</code> | 🔄 <b>Auto-Farm:</b> <code>{'ON' if af else 'OFF'}</code>"
             f"{progress_bar}{cooldown_info}\n"
+            f"🖥 <b>Workers:</b> <code>{fleet['online']} online</code> · "
+            f"<code>{fleet['active']}/{fleet['threads']}T</code> · "
+            f"last <code>{fleet['batch_ok']}✅/{fleet['batch_failed']}❌</code>\n"
+            f"👤 <b>Accounts:</b> <b>{rates['ok']:,}</b> · +{rates['last_hour']}/h · +{rates['last_15m']}/15m\n"
             f"✅ <b>Success:</b> <code>{ok}</code> | ❌ <b>Failed:</b> <code>{failed}</code>\n"
             f"🎁 <b>Stock Total:</b> <b>{ext_total} proxies</b>\n\n"
             f"📋 <b>Last Tries:</b>\n"
@@ -453,10 +608,10 @@ async def run_bot(cfg: dict, mode: str = "both", custom_token: str | None = None
     node_mgr = RemoteNodeManager(cfg)
 
     async def _send_nodes_list(send_fn: Any) -> None:
-        nodes = load_nodes(cfg)
+        nodes = _fresh_nodes(cfg)
         if not nodes:
             await send_fn(
-                "🖥 <b>Remote Nodes / SSH</b>\n\n"
+                "🖥 <b>Remote Workers</b>\n\n"
                 "No remote nodes registered yet.\n\n"
                 "To deploy and run the farm on a remote VPS via SSH, send:\n"
                 "<code>/deploy host:port:user:pass</code>\n"
@@ -466,13 +621,22 @@ async def run_bot(cfg: dict, mode: str = "both", custom_token: str | None = None
             )
             return
 
-        lines = [f"🖥 <b>Remote Nodes ({len(nodes)})</b>:\n"]
+        lines = [f"🖥 <b>Remote Workers ({sum(1 for n in nodes if n.get('status') == 'online')}/{len(nodes)} online)</b>:\n"]
+        order = {"online": 0, "deploying": 1}
+        nodes = sorted(
+            nodes,
+            key=lambda n: (order.get(str(n.get("status")), 2), str(n.get("id", ""))),
+        )
         keyboard_buttons = []
         for n in nodes:
             nid = n.get("id", f"{n.get('host')}:{n.get('port', 22)}")
-            st = n.get("status", "unknown")
-            icon = "🟢" if st == "online" else ("🟡" if st == "deploying" else "🔴")
-            lines.append(f"{icon} <b>{nid}</b> — Status: <code>{st}</code> (User: {n.get('user')})")
+            lines.append(_node_line(n))
+            if n.get("host"):
+                lines.append(
+                    f"   <code>{html.escape(str(n.get('user') or '?'))}@"
+                    f"{html.escape(str(n.get('host')))}:{n.get('port', 22)}</code>"
+                )
+            lines.append("")
             keyboard_buttons.append([
                 InlineKeyboardButton(f"🔍 Status: {nid}", callback_data=f"node_status_{nid}"),
                 InlineKeyboardButton(f"🔄 Auto-Farm", callback_data=f"node_autofarm_{nid}"),
@@ -499,8 +663,6 @@ async def run_bot(cfg: dict, mode: str = "both", custom_token: str | None = None
     # ── Helpers ────────────────────────────────────────────────────────────────
 
     async def _send_status(send_fn: Any) -> None:
-        ok = count_ok(cfg)
-        failed = count_failed(cfg)
         extracted_count = count_extracted_proxies(cfg)
         proxy_counts = runner._pool.count()
         sync_inventory_from_extracted(cfg)
@@ -511,30 +673,57 @@ async def run_bot(cfg: dict, mode: str = "both", custom_token: str | None = None
         est_24h = inv_health.get("estimated_24h", 0)
         made_24h = inv_health.get("made_last_24h", 0)
 
-        if state["auto_farm"]:
-            status_text = "🟢 Auto-Farming"
-        elif runner.is_running:
-            status_text = f"🟡 Running Batch ({runner.active_workers}/{runner.threads} active)"
+        snap = _fleet_snapshot(cfg)
+        live_nodes = snap["live_nodes"]
+        hidden_nodes = snap["hidden_nodes"]
+        fleet = snap["fleet"]
+        rates = snap["rates"]
+        ok = rates["ok"]
+        failed = rates["failed"]
+
+        if fleet["online"] and fleet["active"]:
+            status_text = f"🟢 Farming — {fleet['active']} active"
+        elif fleet["online"] and fleet["batch_ok"]:
+            status_text = "🟢 Farming"
+        elif fleet["online"]:
+            status_text = "🟡 Workers online, idle"
+        elif fleet["nodes"]:
+            status_text = "🟠 Workers stale/offline"
         else:
-            status_text = "⚪ Idle"
+            status_text = "⚪ No workers"
 
         speed_1h_gb = round(speed_1h / 10.0, 1)
         est_24h_gb = round(est_24h / 10.0, 1)
         made_24h_gb = round(made_24h / 10.0, 1)
         avail_gb = round(avail / 10.0, 1)
         total_gb = round(extracted_count / 10.0, 1)
+        node_block = (
+            "\n".join(_node_line(n) for n in live_nodes)
+            if live_nodes
+            else "<i>No live workers connected.</i>"
+        )
+        if hidden_nodes:
+            node_block += (
+                f"\n💤 <i>{hidden_nodes} stale registry entr"
+                f"{'y' if hidden_nodes == 1 else 'ies'} hidden</i>"
+            )
 
         await send_fn(
-            f"<b>Farm Status</b>\n"
+            f"⚡ <b>GoLogin Farm — Live Status</b>\n"
             f"State: {status_text}\n"
-            f"🧵 Threads / Concurrency: <b>{runner.threads}</b>\n"
-            f"⚡ Speed: <b>+{speed_1h}/hr</b> (<b>+{speed_1h_gb} GB/h</b>)\n"
-            f"📈 Est. 24h: <b>~{est_24h:,}</b> (<b>~{est_24h_gb:,} GB</b>)\n"
-            f"🎁 Made 24h: <b>{made_24h:,}</b> (<b>{made_24h_gb:,} GB</b>)\n"
-            f"✅ Accounts OK: {ok} | ❌ Failed: {failed}\n"
-            f"💎 Total Mined: <b>{extracted_count:,}</b> (<b>{total_gb:,} GB</b>)\n"
-            f"🟢 Available to Sell: <b>{avail:,}</b> (<b>{avail_gb:,} GB</b>) | 🔴 Sold: <b>{sold:,}</b>\n"
-            f"🌐 Active Pool: {proxy_counts['resi']} resi / {proxy_counts['dc']} dc",
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>Accounts:</b> +{rates['last_hour']}/h · 15m +{rates['last_15m']} · master {ok:,}\n"
+            f"🎁 <b>Proxies:</b> +{speed_1h}/h (+{speed_1h_gb} GB/h) · mined {extracted_count:,} ({total_gb} GB)\n"
+            f"📈 Est. 24h: ~{est_24h:,} proxies (~{est_24h_gb} GB) · made 24h {made_24h:,} ({made_24h_gb} GB)\n"
+            f"🖥 <b>Workers:</b> {fleet['online']} online"
+            f"{f' · {hidden_nodes} stale hidden' if hidden_nodes else ''} · "
+            f"{fleet['active']}/{fleet['threads']} threads active\n"
+            f"✅ <b>Last batch:</b> {fleet['batch_ok']} ok / {fleet['batch_failed']} failed · "
+            f"accounts OK {ok:,} / failed {failed:,}\n"
+            f"💎 <b>Stock:</b> {avail:,} available ({avail_gb} GB) · sold {sold:,} · "
+            f"pool {proxy_counts['resi']} resi / {proxy_counts['dc']} dc\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Worker fleet</b>\n{node_block}",
             parse_mode="HTML",
             reply_markup=_main_keyboard(auto_farm=state["auto_farm"], threads=runner.threads),
         )
@@ -542,12 +731,18 @@ async def run_bot(cfg: dict, mode: str = "both", custom_token: str | None = None
     async def _send_health(send_fn: Any) -> None:
         health = await runner.health_check()
         solver_ok = health["solver"].get("ok", False)
+        snap = _fleet_snapshot(cfg)
+        fleet = snap["fleet"]
+        hidden = snap["hidden_nodes"]
         lines = [
             "<b>Health Check</b>",
-            f"Solver: {'✅ Online' if solver_ok else '❌ Error'}",
+            f"Workers: {fleet['online']} online{f' ({hidden} stale hidden)' if hidden else ''}"
+            f" · {fleet['threads']} threads ({fleet['active']} active)",
+            f"Local solver: {'✅ Online' if solver_ok else '⚪ Not running (workers use their own)'}",
             f"Proxy probe: {'✅ Reachable' if health['proxy_sample_ok'] else '❌ Failed'}",
-            f"Threads: {health.get('threads', runner.threads)} (Active: {health.get('active_workers', runner.active_workers)})",
             f"Active Proxy Pool: {health['proxy_pool']['total']} proxies",
+            f"Local runner: {health.get('threads', runner.threads)}T "
+            f"({health.get('active_workers', runner.active_workers)} active)",
             f"Accounts OK/Failed: {health['accounts_ok']}/{health['accounts_failed']}",
             f"Extracted Proxies: {health.get('extracted_proxies', 0)}",
         ]
@@ -901,9 +1096,15 @@ async def run_bot(cfg: dict, mode: str = "both", custom_token: str | None = None
             return
         chat_id = _resolve_chat(update.effective_chat.id)
         port = cfg.get("panel", {}).get("port", 8080)
+        snap = _fleet_snapshot(cfg)
+        fleet = snap["fleet"]
+        rates = snap["rates"]
         await update.message.reply_text(
             "👑 <b>GoLogin Farm & Seller Operations System</b> online.\n\n"
-            f"🧵 Multi-thread concurrency: <b>{runner.threads} threads</b>\n"
+            f"🖥 Workers: <b>{fleet['online']} online</b> · "
+            f"{fleet['threads']} threads ({fleet['active']} active)\n"
+            f"⚡ Speed: <b>+{rates['last_hour']}/h</b> accounts · 15m +{rates['last_15m']}\n"
+            f"👤 Master store: <b>{rates['ok']:,}</b> accounts · {rates['failed']:,} failed\n"
             f"👑 Admin Web Dashboard: <code>{_public_base(cfg)}/admin</code>\n"
             f"🔑 Web Credentials: <code>omar</code> | <code>7Ko5zHKFH2PRqYpQqgjVRden8Lo@#9!</code>\n"
             f"🔐 2FA: <b>Google Authenticator TOTP Enabled</b>\n"
