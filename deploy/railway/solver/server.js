@@ -583,6 +583,27 @@ app.get('/health', (req, res) =>
 async function main() {
     const exePath = findPatchrightExe();
 
+    function listen(port) {
+        return new Promise((resolve, reject) => {
+            const srv = app.listen(port, () => {
+                console.log(`  Turnstile Solver  |  @YeatTheLegit / @yeatdiddy`);
+                console.log(`  GET http://localhost:${port}/solve?url=<site>&sitekey=<key>`);
+                console.log(`  headless=${HEADLESS}  pool=${POOL_SIZE}  max_concurrent=${MAX_CONCURRENT}  browser=${exePath || 'bundled'}`);
+                resolve(srv);
+            });
+            srv.on('error', reject);
+        });
+    }
+
+    await listen(PORT);
+    if (PORT !== FIXED_PORT) {
+        try {
+            await listen(FIXED_PORT);
+        } catch (e) {
+            console.error(`secondary listen on ${FIXED_PORT} failed: ${e.message}`);
+        }
+    }
+
     browser = await chromium.launch({
         executablePath: exePath || undefined,
         headless: HEADLESS,
@@ -602,32 +623,6 @@ async function main() {
 
     for (let i = 0; i < POOL_SIZE; i++) {
         ctxPool.push(await browser.newContext({ viewport: null }));
-    }
-
-    function listen(port) {
-        return new Promise((resolve, reject) => {
-            // No explicit host: Node binds :: (dual-stack) when available, so the
-            // solver is reachable on both IPv4 and IPv6 private networks.
-            const srv = app.listen(port, () => {
-                console.log(`  Turnstile Solver  |  @YeatTheLegit / @yeatdiddy`);
-                console.log(`  GET http://localhost:${port}/solve?url=<site>&sitekey=<key>`);
-                console.log(`  headless=${HEADLESS}  pool=${POOL_SIZE}  max_concurrent=${MAX_CONCURRENT}  browser=${exePath || 'bundled'}`);
-                resolve(srv);
-            });
-            srv.on('error', reject);
-        });
-    }
-
-    // Railway injects $PORT for its healthcheck, while the farm always talks to
-    // the solver on the private network at :6767. Listen on both so neither the
-    // platform healthcheck nor SOLVER_URL can drift out of sync.
-    await listen(PORT);
-    if (PORT !== FIXED_PORT) {
-        try {
-            await listen(FIXED_PORT);
-        } catch (e) {
-            console.error(`secondary listen on ${FIXED_PORT} failed: ${e.message}`);
-        }
     }
 }
 
