@@ -581,14 +581,11 @@ app.get('/health', (req, res) =>
 );
 
 async function main() {
-    const exePath = findPatchrightExe();
-
     function listen(port) {
         return new Promise((resolve, reject) => {
-            const srv = app.listen(port, () => {
+            const srv = app.listen(port, '0.0.0.0', () => {
                 console.log(`  Turnstile Solver  |  @YeatTheLegit / @yeatdiddy`);
-                console.log(`  GET http://localhost:${port}/solve?url=<site>&sitekey=<key>`);
-                console.log(`  headless=${HEADLESS}  pool=${POOL_SIZE}  max_concurrent=${MAX_CONCURRENT}  browser=${exePath || 'bundled'}`);
+                console.log(`  GET http://0.0.0.0:${port}/solve?url=<site>&sitekey=<key>`);
                 resolve(srv);
             });
             srv.on('error', reject);
@@ -603,6 +600,8 @@ async function main() {
             console.error(`secondary listen on ${FIXED_PORT} failed: ${e.message}`);
         }
     }
+
+    const exePath = findPatchrightExe();
 
     browser = await chromium.launch({
         executablePath: exePath || undefined,
