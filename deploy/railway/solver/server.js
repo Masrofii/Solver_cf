@@ -600,6 +600,13 @@ async function main() {
             console.error(`secondary listen on ${FIXED_PORT} failed: ${e.message}`);
         }
     }
+    if (PORT !== 10000 && FIXED_PORT !== 10000) {
+        try {
+            await listen(10000);
+        } catch (e) {
+            console.error(`tertiary listen on 10000 failed: ${e.message}`);
+        }
+    }
 
     const exePath = findPatchrightExe();
 
