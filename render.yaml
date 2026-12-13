@@ -7,8 +7,8 @@ services:
     schedule: "0 */6 * * *"
     dockerfilePath: ./Dockerfile
     dockerCommand: >-
-      python -u ulp_dump.py all --chat me --out /tmp/ulp_dump
-      --send-to me
+      python -u ulp_dump.py all --chat me --limit 500 --max-file-mb 20
+      --max-total-mb 60 --out /tmp/ulp_dump --send-to me
     autoDeploy: true
     envVars:
       - key: TELEGRAM_API_ID

@@ -400,6 +400,23 @@ def extract_all_from_file(fpath: str, full_line: bool = False) -> tuple:
     return results, "All"
 
 
+def iter_all_from_file(fpath: str, full_line: bool = False,
+                       batch_size: int = 50_000):
+    """Yield ALL combos from a file in batches — bounded memory for huge dumps."""
+    batch = []
+    with open(fpath, "r", encoding="utf-8-sig", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            batch.append(line)
+            if len(batch) >= batch_size:
+                yield from extract_all(batch, full_line)[0]
+                batch = []
+        if batch:
+            yield from extract_all(batch, full_line)[0]
+
+
 def get_stats(lines: list) -> dict:
     non_empty = [l.strip() for l in lines if l.strip()]
     total     = len(non_empty)

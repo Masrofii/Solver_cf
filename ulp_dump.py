@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -138,6 +139,10 @@ async def tg_dump(args, raw_dir: Path) -> list[Path]:
 
     wanted = tuple(e.lower() for e in
                    (TXT_EXT + (ARCHIVE_EXT if args.archives else ())))
+    max_file = int(getattr(args, "max_file_mb", 0) or 0) * 1024 * 1024
+    max_total = int(getattr(args, "max_total_mb", 0) or 0) * 1024 * 1024
+    total_bytes = 0
+    skipped = 0
     saved: list[Path] = []
 
     await client.start()
@@ -171,18 +176,41 @@ async def tg_dump(args, raw_dir: Path) -> list[Path]:
                         continue
                     seen_msgs.add(key)
 
+                    size = int(getattr(doc, "file_size", 0) or 0)
                     stem = safe_name(fname, f"doc_{msg.id}")
+                    if max_file and size > max_file:
+                        log(f"tg:   - skip {stem} ({human(size)} > {args.max_file_mb} MB cap)")
+                        skipped += 1
+                        continue
+                    if max_total and total_bytes + size > max_total:
+                        log(f"tg:   - skip {stem} (total cap {args.max_total_mb} MB)")
+                        skipped += 1
+                        continue
+
                     dest = raw_dir / f"{short_hash(str(chat))}_{msg.id}_{stem}"
                     if dest.exists() and dest.stat().st_size > 0:
                         saved.append(dest)
+                        total_bytes += dest.stat().st_size
                         found += 1
                         continue
                     try:
                         path = await client.download_media(msg, file_name=str(dest))
                         if path and Path(path).exists() and Path(path).stat().st_size > 0:
+                            actual = Path(path).stat().st_size
+                            if max_file and actual > max_file:
+                                log(f"tg:   - drop {stem} ({human(actual)} > cap)")
+                                Path(path).unlink(missing_ok=True)
+                                skipped += 1
+                                continue
+                            if max_total and total_bytes + actual > max_total:
+                                log(f"tg:   - drop {stem} (total cap)")
+                                Path(path).unlink(missing_ok=True)
+                                skipped += 1
+                                continue
+                            total_bytes += actual
                             saved.append(Path(path))
                             found += 1
-                            log(f"tg:   + {stem} ({human(Path(path).stat().st_size)})")
+                            log(f"tg:   + {stem} ({human(actual)})")
                         else:
                             log(f"tg:   ! empty download for {fname or msg.id}")
                     except Exception as exc:
@@ -196,6 +224,8 @@ async def tg_dump(args, raw_dir: Path) -> list[Path]:
         except Exception:
             pass
 
+    if skipped:
+        log(f"tg: skipped {skipped} file(s) over size caps")
     return saved
 
 
@@ -246,7 +276,8 @@ def _filename_from(url: str, headers: dict) -> str:
     return safe_name(path.rsplit("/", 1)[-1] or "download.txt")
 
 
-async def _fetch(session, url: str, dest_dir: Path, headers: dict | None = None) -> Path | None:
+async def _fetch(session, url: str, dest_dir: Path, headers: dict | None = None,
+                 max_bytes: int = 0) -> Path | None:
     import aiohttp
     try:
         async with session.get(url, headers=headers or {}) as resp:
@@ -257,7 +288,19 @@ async def _fetch(session, url: str, dest_dir: Path, headers: dict | None = None)
             if not name.lower().endswith(TXT_EXT + ARCHIVE_EXT):
                 name += ".txt"
             dest = dest_dir / f"http_{short_hash(url)}_{name}"
-            data = await resp.read()
+            length = resp.content_length or 0
+            if max_bytes and length > max_bytes:
+                log(f"http: {url} → skip ({human(length)} over cap)")
+                return None
+            chunks: list[bytes] = []
+            got = 0
+            async for chunk in resp.content.iter_chunked(1 << 16):
+                got += len(chunk)
+                if max_bytes and got > max_bytes:
+                    log(f"http: {url} → skip (over {human(max_bytes)} cap)")
+                    return None
+                chunks.append(chunk)
+            data = b"".join(chunks)
             if not data:
                 log(f"http: {url} → empty body")
                 return None
@@ -269,14 +312,15 @@ async def _fetch(session, url: str, dest_dir: Path, headers: dict | None = None)
         return None
 
 
-async def url_dump(urls: list[str], raw_dir: Path, headers: dict | None = None) -> list[Path]:
+async def url_dump(urls: list[str], raw_dir: Path, headers: dict | None = None,
+                   max_bytes: int = 0) -> list[Path]:
     import aiohttp
     out: list[Path] = []
     connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
     async with aiohttp.ClientSession(
             connector=connector, timeout=aiohttp.ClientTimeout(total=180)) as sess:
         for url in urls:
-            got = await _fetch(sess, url, raw_dir, headers)
+            got = await _fetch(sess, url, raw_dir, headers, max_bytes)
             if got:
                 out.append(got)
     return out
@@ -353,7 +397,8 @@ async def render_dump(args, raw_dir: Path) -> list[Path]:
         headers["Authorization"] = f"Bearer {key}"
     elif args.render_auth == "key":
         headers["X-API-Key"] = key
-    return await url_dump(urls, raw_dir, headers)
+    max_bytes = int(getattr(args, "max_file_mb", 0) or 0) * 1024 * 1024
+    return await url_dump(urls, raw_dir, headers, max_bytes)
 
 
 # ── archive extraction ────────────────────────────────────────────────────────
@@ -381,49 +426,89 @@ def expand_archives(paths: list[Path], raw_dir: Path) -> list[Path]:
 # ── cleaning ──────────────────────────────────────────────────────────────────
 
 def clean_files(paths: list[Path], clean_dir: Path, mode: str = "combo") -> dict:
-    """Clean every .txt into deduped combos; write per-file + ALL + report."""
+    """Clean every .txt into deduped combos; write per-file + ALL + report.
+
+    Dedupe lives in a temporary SQLite table so multi-hundred-MB dumps do not
+    have to fit in RAM as one giant Python set.
+    """
     clean_dir.mkdir(parents=True, exist_ok=True)
     full_line = mode == "full"
-    seen: set[str] = set()
-    all_lines: list[str] = []
+    db_path = clean_dir / "_dedupe.sqlite"
+    try:
+        db_path.unlink()
+    except OSError:
+        pass
+    con = sqlite3.connect(str(db_path))
+    con.execute("PRAGMA journal_mode=OFF")
+    con.execute("PRAGMA synchronous=OFF")
+    con.execute("PRAGMA cache_size=-65536")
+    con.execute(
+        "CREATE TABLE combos (k TEXT PRIMARY KEY, v TEXT NOT NULL, src TEXT NOT NULL)")
     per_file: list[dict] = []
-
-    for path in paths:
-        try:
-            combos, _label = combo.extract_all_from_file(str(path), full_line=full_line)
-        except Exception as exc:
-            log(f"clean: {path.name} failed: {exc}")
-            continue
-        fresh = []
-        for line in combos:
-            key = line.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            fresh.append(line)
-        if fresh:
-            out = clean_dir / f"{path.stem}.clean.txt"
-            out.write_text("\n".join(fresh) + "\n", encoding="utf-8")
-            all_lines.extend(fresh)
-        per_file.append({
-            "file": path.name,
-            "valid": len(combos),
-            "unique_new": len(fresh),
-        })
-        log(f"clean: {path.name} → {len(combos)} valid, {len(fresh)} new")
-
+    total_unique = 0
     all_path = None
-    if all_lines:
-        all_path = clean_dir / "ALL.txt"
-        all_path.write_text("\n".join(all_lines) + "\n", encoding="utf-8")
-        log(f"clean: ALL.txt → {len(all_lines)} unique combos")
+
+    try:
+        for path in paths:
+            before = con.total_changes
+            valid = 0
+            batch: list[tuple] = []
+            try:
+                for item in combo.iter_all_from_file(str(path), full_line=full_line):
+                    valid += 1
+                    batch.append((item.lower(), item, path.name))
+                    if len(batch) >= 5000:
+                        con.executemany(
+                            "INSERT OR IGNORE INTO combos (k, v, src) VALUES (?, ?, ?)",
+                            batch)
+                        batch = []
+                if batch:
+                    con.executemany(
+                        "INSERT OR IGNORE INTO combos (k, v, src) VALUES (?, ?, ?)",
+                        batch)
+                con.commit()
+            except Exception as exc:
+                con.rollback()
+                con.execute("DELETE FROM combos WHERE src = ?", (path.name,))
+                con.commit()
+                log(f"clean: {path.name} failed: {exc}")
+                continue
+
+            fresh = con.total_changes - before
+            if fresh:
+                out = clean_dir / f"{path.stem}.clean.txt"
+                with open(out, "w", encoding="utf-8", newline="\n") as fh:
+                    for (value,) in con.execute(
+                            "SELECT v FROM combos WHERE src = ? ORDER BY rowid",
+                            (path.name,)):
+                        fh.write(value + "\n")
+            per_file.append({
+                "file": path.name,
+                "valid": valid,
+                "unique_new": fresh,
+            })
+            log(f"clean: {path.name} → {valid} valid, {fresh} new")
+
+        total_unique = con.execute("SELECT COUNT(*) FROM combos").fetchone()[0]
+        if total_unique:
+            all_path = clean_dir / "ALL.txt"
+            with open(all_path, "w", encoding="utf-8", newline="\n") as fh:
+                for (value,) in con.execute("SELECT v FROM combos ORDER BY rowid"):
+                    fh.write(value + "\n")
+            log(f"clean: ALL.txt → {total_unique} unique combos")
+    finally:
+        con.close()
+        try:
+            db_path.unlink()
+        except OSError:
+            pass
 
     report = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "mode": mode,
         "files_in": len(paths),
         "files_with_output": sum(1 for f in per_file if f["unique_new"]),
-        "total_unique": len(all_lines),
+        "total_unique": total_unique,
         "all_file": str(all_path) if all_path else None,
         "files": per_file,
     }
@@ -449,6 +534,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="dialogs scanned when no --chat given (default 50)")
     p.add_argument("--archives", action="store_true",
                    help="also download/extract .zip/.rar/.7z")
+    p.add_argument("--max-file-mb", dest="max_file_mb", type=int, default=20,
+                   help="skip any single file bigger than this MB (0 = no limit; default 20)")
+    p.add_argument("--max-total-mb", dest="max_total_mb", type=int, default=60,
+                   help="cap total download per run in MB (0 = no limit; default 60)")
 
     p.add_argument("--url", action="append", default=[],
                    help="direct .txt/archive URL (repeatable)")
@@ -526,7 +615,8 @@ async def run(args) -> int:
                  Path(args.urls_file).read_text(encoding="utf-8").splitlines()
                  if ln.strip() and not ln.strip().startswith("#")]
     if urls and args.source in ("url", "all"):
-        fetched += await url_dump(urls, raw_dir)
+        max_bytes = int(getattr(args, "max_file_mb", 0) or 0) * 1024 * 1024
+        fetched += await url_dump(urls, raw_dir, max_bytes=max_bytes)
 
     if args.source in ("render", "all"):
         fetched += await render_dump(args, raw_dir)
