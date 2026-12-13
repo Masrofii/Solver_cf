@@ -167,6 +167,9 @@ async def tg_dump(args, raw_dir: Path) -> list[Path]:
                     doc = getattr(msg, "document", None)
                     if not doc:
                         continue
+                    # don't re-ingest our own ALL.txt uploads
+                    if (getattr(msg, "caption", "") or "").startswith("ULP dump"):
+                        continue
                     fname = (getattr(doc, "file_name", "") or "")
                     low = fname.lower()
                     if not low.endswith(wanted):
