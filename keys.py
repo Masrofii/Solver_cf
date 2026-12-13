@@ -28,7 +28,21 @@ import string
 import threading
 from datetime import datetime, timedelta, timezone
 
-ADMIN_IDS: set[int] = {8550198013}
+ADMIN_IDS: set[int] = {8550198013, 8319534224}
+
+
+def _env_admin_ids() -> set[int]:
+    """Extra admins from ADMIN_IDS / OWNER_ID env (comma-separated)."""
+    out: set[int] = set()
+    for name in ("ADMIN_IDS", "OWNER_ID"):
+        for part in os.environ.get(name, "").replace(";", ",").split(","):
+            part = part.strip()
+            if part.isdigit():
+                out.add(int(part))
+    return out
+
+
+ADMIN_IDS |= _env_admin_ids()
 
 FREE_DAILY_LIMIT = 1  # free (unsubscribed) extraction/download jobs per day
 
