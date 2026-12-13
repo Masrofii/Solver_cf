@@ -350,36 +350,22 @@ def _url_domain(line: str) -> str | None:
     return None
 
 
-def extract_from_file(fpath: str, target: str, full_line: bool = False) -> tuple:
-    """Stream-extract from a file path without loading all lines into RAM."""
+def extract_from_file(fpath: str, target: str, full_line: bool = False,
+                      limit: int = 0) -> tuple:
+    """Stream-extract from a file path without loading all lines into RAM.
+
+    limit > 0 stops after that many unique combos (0 = unlimited).
+    """
     BATCH = 100_000
     batch, results, seen = [], [], set()
-    with open(fpath, "r", encoding="utf-8-sig", errors="replace") as fh:
-        for raw in fh:
-            line = raw.rstrip("\r\n")
-            if not line:
-                continue
-            batch.append(line)
-            if len(batch) >= BATCH:
-                for r, _ in [extract(batch, target, full_line)]:
-                    for item in r:
-                        k = item.lower()
-                        if k not in seen:
-                            seen.add(k); results.append(item)
-                batch = []
-    if batch:
-        for item in extract(batch, target, full_line)[0]:
-            k = item.lower()
-            if k not in seen:
-                seen.add(k); results.append(item)
     label = f"@{clean_domain(target)}" if "." in target and " " not in target else f'"{target}"'
-    return results, label
 
+    def drain(items):
+        for item in items:
+            k = item.lower()
+            if k not in seen:
+                seen.add(k); results.append(item)
 
-def extract_all_from_file(fpath: str, full_line: bool = False) -> tuple:
-    """Stream-extract ALL combos from a file path without loading all lines into RAM."""
-    BATCH = 100_000
-    batch, results, seen = [], [], set()
     with open(fpath, "r", encoding="utf-8-sig", errors="replace") as fh:
         for raw in fh:
             line = raw.rstrip("\r\n")
@@ -387,17 +373,44 @@ def extract_all_from_file(fpath: str, full_line: bool = False) -> tuple:
                 continue
             batch.append(line)
             if len(batch) >= BATCH:
-                for item in extract_all(batch, full_line)[0]:
-                    k = item.lower()
-                    if k not in seen:
-                        seen.add(k); results.append(item)
+                drain(extract(batch, target, full_line)[0])
                 batch = []
+                if limit and len(results) >= limit:
+                    return results[:limit], label
     if batch:
-        for item in extract_all(batch, full_line)[0]:
+        drain(extract(batch, target, full_line)[0])
+    return (results[:limit] if limit else results), label
+
+
+def extract_all_from_file(fpath: str, full_line: bool = False,
+                          limit: int = 0) -> tuple:
+    """Stream-extract ALL combos from a file path without loading all lines into RAM.
+
+    limit > 0 stops after that many unique combos (0 = unlimited).
+    """
+    BATCH = 100_000
+    batch, results, seen = [], [], set()
+
+    def drain(items):
+        for item in items:
             k = item.lower()
             if k not in seen:
                 seen.add(k); results.append(item)
-    return results, "All"
+
+    with open(fpath, "r", encoding="utf-8-sig", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            batch.append(line)
+            if len(batch) >= BATCH:
+                drain(extract_all(batch, full_line)[0])
+                batch = []
+                if limit and len(results) >= limit:
+                    return results[:limit], "All"
+    if batch:
+        drain(extract_all(batch, full_line)[0])
+    return (results[:limit] if limit else results), "All"
 
 
 def iter_all_from_file(fpath: str, full_line: bool = False,

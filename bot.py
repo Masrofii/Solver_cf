@@ -22,6 +22,23 @@ import os
 import shutil
 import tempfile
 
+
+def _load_env_file(path: str = ".env") -> None:
+    """Load .env for local runs; real environment variables always win."""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+    except OSError:
+        pass
+
+
+_load_env_file()
+
 from telegram import (
     InlineKeyboardButton, InlineKeyboardMarkup, Update,
 )
@@ -88,6 +105,8 @@ MAX_TG_FILE    = 20 * 1024 * 1024       # 20 MB Telegram Bot-API limit
 MAX_LINK_MB    = 500
 MAX_FILE_BYTES = 200 * 1024 ** 3        # 200 GB hard cap per file
 DISK_RESERVE   = 512 * 1024 * 1024     # keep 512 MB free at all times
+LARGE_TXT_BYTES = 25 * 1024 * 1024     # bigger txt loads stream from disk
+STREAM_RESULT_LIMIT = 250_000          # max combos per stream extract
 PREVIEW_LINES  = 12
 PROGRESS_UPDATE_INTERVAL = 1            # seconds between progress bar edits
 DONE_BAR_PAUSE = 0.8                    # seconds the 100% bar stays visible before ✅ message
@@ -517,6 +536,26 @@ async def _send_results(
     )
 
 
+async def _stream_extract(msg, ctx: ContextTypes.DEFAULT_TYPE, fpath: str,
+                          fname: str, keyword: str, full_ln: bool):
+    """Extract from an on-disk file without loading it into RAM."""
+    kw = (keyword or "").strip()
+    if not kw or kw.lower() in ("all", "*"):
+        results, label = await asyncio.to_thread(
+            combo_extract_all_file, fpath, full_ln, STREAM_RESULT_LIMIT)
+    else:
+        results, label = await asyncio.to_thread(
+            combo_extract_file, fpath, kw, full_ln, STREAM_RESULT_LIMIT)
+    capped = len(results) >= STREAM_RESULT_LIMIT
+    results = _filter_mode_results(results, _mode(ctx))
+    await _send_results(msg, ctx, results, label, fname)
+    if capped:
+        await msg.reply_text(
+            f"⚠️ Stopped at {STREAM_RESULT_LIMIT:,} combos — use a more "
+            "specific keyword for a smaller result.")
+    return results
+
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 # ── Premium-emoji HTML messaging ────────────────────────────────────────────
@@ -831,6 +870,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if is_admin(uid):
         text += (
             "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock\n"
+            "📂 /dumps — list dumped .txt · /dumped [name] — extract one\n"
         )
     if msg:
         try:
@@ -1336,6 +1376,118 @@ async def cmd_coupons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Send a log archive or .txt — I will extract promo/coupon codes."
     )
 
+async def cmd_dumps(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/dumps — list newest .txt files sitting in Saved Messages."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+
+    from tg_downloader import list_saved_txt, session_user_id
+
+    sid = await session_user_id()
+    if not (is_admin(uid) or (sid and uid == sid)):
+        await update.message.reply_text(
+            "⛔ Dump commands are restricted to the dump owner account.")
+        return
+
+    status = await update.message.reply_text("🔎 Reading Saved Messages…")
+    docs = await list_saved_txt()
+    if not docs:
+        await status.edit_text("📂 No .txt files found in Saved Messages.")
+        return
+
+    lines = [f"📂 <b>Dumped .txt files</b> — {len(docs)} newest\n"]
+    for i, doc in enumerate(docs, 1):
+        lines.append(
+            f"{i}. <code>{esc(doc['name'])}</code> — {doc['size'] / 1_048_576:.1f} MB")
+    lines.append(
+        "\n<code>/dumped &lt;part of name&gt;</code> — e.g. <code>/dumped 1.3M</code>\n"
+        "<code>/dumped</code> — newest <code>ALL.txt</code> from the dump job")
+    await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_dumped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/dumped [name] — pull a dumped .txt from Saved Messages and extract it."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+
+    from tg_downloader import fetch_saved_txt, session_user_id
+
+    sid = await session_user_id()
+    if not (is_admin(uid) or (sid and uid == sid)):
+        await update.message.reply_text(
+            "⛔ Dump commands are restricted to the dump owner account.")
+        return
+
+    if _in_batch(ctx) or _state(ctx) != S.IDLE:
+        await update.message.reply_text(
+            "⚠️ Finish the current job or /cancel first.")
+        return
+
+    match = " ".join(ctx.args).strip()
+    _reset(ctx)
+    tmp = _make_tmp(ctx)
+    label = f"<code>{esc(match)}</code>" if match else "latest <code>ALL.txt</code>"
+    status = await update.message.reply_text(
+        f"⏳ Downloading {label} from Saved Messages…\n"
+        "Large files can take a minute.",
+        parse_mode=ParseMode.HTML)
+
+    dest = os.path.join(tmp, "saved_dump.txt")
+    try:
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+    except OSError:
+        free = 0
+    budget = max(0, free - DISK_RESERVE) if free else 0
+    try:
+        info = await fetch_saved_txt(match, dest, max_bytes=budget)
+    except Exception as exc:
+        await status.edit_text(f"❌ Download failed: {esc(exc)}",
+                               parse_mode=ParseMode.HTML)
+        _reset(ctx)
+        return
+
+    if not info:
+        await status.edit_text("❌ No matching .txt file in Saved Messages.")
+        _reset(ctx)
+        return
+
+    if info.get("too_large"):
+        await status.edit_text(
+            f"❌ <b>{esc(info['name'])}</b> is {info['size'] / 1_048_576:.1f} MB — "
+            f"only {budget / 1_048_576:.0f} MB of disk is free.\n"
+            "Pick a smaller file with /dumps.",
+            parse_mode=ParseMode.HTML)
+        _reset(ctx)
+        return
+
+    final = os.path.join(tmp, os.path.basename(info["name"]))
+    if os.path.abspath(info["path"]) != os.path.abspath(final):
+        os.replace(info["path"], final)
+
+    await status.edit_text(
+        f"✅ <b>{esc(info['name'])}</b> — {info['size'] / 1_048_576:.1f} MB\n"
+        "Preparing extractor…",
+        parse_mode=ParseMode.HTML)
+
+    try:
+        await _handle_input(update, ctx, final, info["name"], info["size"])
+    except Exception as exc:
+        await status.edit_text(f"❌ Could not load file: {esc(exc)}",
+                               parse_mode=ParseMode.HTML)
+        _reset(ctx)
+        return
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+
 async def cmd_combo_mode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     current = _mode(ctx)
     await update.message.reply_text(
@@ -1477,7 +1629,27 @@ async def _load_txt_and_ask(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
                              batch_info: dict = None):
     """Load txt lines into user_data, then show the domain menu."""
     try:
-        # Stream line-by-line — avoids doubling RAM usage on large files
+        size = os.path.getsize(txt_path)
+    except OSError:
+        size = 0
+
+    if size > LARGE_TXT_BYTES:
+        # Giant dump — never load it into RAM. Follow-up keywords stream from disk.
+        ctx.user_data["file_path"] = txt_path
+        ctx.user_data["file_name"] = file_name
+        ctx.user_data["large_file"] = True
+        ctx.user_data["source"] = "txt"
+        _set_state(ctx, S.WAIT_KEYWORD)
+        await update.effective_message.reply_text(
+            f"📄 *{file_name}* — {size / 1_048_576:.0f} MB\n"
+            "Large file: extraction streams from disk.\n\n"
+            "Send a keyword to extract — e.g. `netflix`, `gmail.com`, "
+            "or `all`.",
+            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    try:
+        # Stream line-by-line - avoids doubling RAM usage on large files
         with open(txt_path, "r", encoding="utf-8", errors="replace") as fh:
             lines = [ln.rstrip("\r\n") for ln in fh if ln.strip()]
     except Exception as e:
@@ -2800,8 +2972,7 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
         ctx.user_data["large_file"] = True
         for kw in keywords:
             await ctx.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
-            results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
-            await _send_results(msg, ctx, results, label, tg_name)
+            await _stream_extract(msg, ctx, fpath, tg_name, kw, full_ln)
 
         _set_state(ctx, S.WAIT_KEYWORD)
         await msg.reply_markdown(
@@ -2851,8 +3022,7 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
         fname = ctx.user_data.get("file_name", "file.txt")
         for kw in keywords:
             await ctx.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
-            results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
-            await _send_results(msg, ctx, results, label, fname)
+            await _stream_extract(msg, ctx, fpath, fname, kw, full_ln)
         _set_state(ctx, S.WAIT_KEYWORD)
         await msg.reply_markdown(
             "✅ Done! Type another keyword to extract more, or /cancel to finish."
@@ -3346,7 +3516,7 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "8612257727:AAH1S2xtrHzjMwcKL9Tjm50wVzOTouND784")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN not set")
 
@@ -3409,6 +3579,8 @@ def main():
     app.add_handler(CommandHandler("combo_mode",  cmd_combo_mode))
     app.add_handler(CommandHandler("logs_ulp",    cmd_logs_ulp))
     app.add_handler(CommandHandler("coupons",     cmd_coupons))
+    app.add_handler(CommandHandler("dumps",       cmd_dumps))
+    app.add_handler(CommandHandler("dumped",      cmd_dumped))
     app.add_handler(CommandHandler("cancel",      cmd_cancel))
     app.add_handler(CommandHandler("login",       cmd_login))
     app.add_handler(CommandHandler("id",          cmd_id))
@@ -3521,6 +3693,12 @@ def main():
 
     app.post_init = post_init
     logger.info("Bot starting…")
+    # Python 3.14 removed the implicit main-thread event loop; PTB 21.x still
+    # calls asyncio.get_event_loop() inside run_polling().
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=False,

@@ -20,6 +20,12 @@ import asyncio
 import logging
 import os
 
+# Pyrogram 2.x calls asyncio.get_event_loop() at import; Python 3.14 has none.
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client
 
 logger = logging.getLogger(__name__)
@@ -283,6 +289,99 @@ async def download_tg_file(
 
 def using_user_session() -> bool:
     return bool(_USER_SESSION and _user_client and _user_client.is_connected)
+
+
+async def session_user_id() -> int:
+    """Return the Telegram user id of the configured user session (0 if none)."""
+    global _USER_SESSION_UID
+    if not _USER_SESSION_UID:
+        cl = await _get_user_client()
+        if cl:
+            try:
+                me = await cl.get_me()
+                _USER_SESSION_UID = me.id
+            except Exception:
+                pass
+    return _USER_SESSION_UID
+
+
+async def list_saved_txt(max_items: int = 15, scan_limit: int = 500) -> list[dict]:
+    """Newest .txt documents in Saved Messages, newest first."""
+    cl = await _get_user_client()
+    if not cl:
+        return []
+    out: list[dict] = []
+    async for msg in cl.get_chat_history("me", limit=scan_limit):
+        doc = getattr(msg, "document", None)
+        if not doc:
+            continue
+        name = doc.file_name or ""
+        if not name.lower().endswith(".txt"):
+            continue
+        out.append({
+            "name": name,
+            "size": int(doc.file_size or 0),
+            "message_id": msg.id,
+            "date": msg.date,
+        })
+        if len(out) >= max_items:
+            break
+    return out
+
+
+async def fetch_saved_txt(match: str, dest_path: str, scan_limit: int = 1000,
+                          max_bytes: int = 0) -> dict | None:
+    """Find and download a .txt from Saved Messages.
+
+    match == "" -> newest file named ALL.txt uploaded by the dump job,
+    otherwise the newest .txt whose name contains `match` (case-insensitive).
+    max_bytes > 0 -> refuse files bigger than that (returns {"too_large": ...}).
+    """
+    cl = await _get_user_client()
+    if not cl:
+        return None
+    needle = (match or "").strip().lower()
+    chosen = None
+    fallback = None
+
+    async for msg in cl.get_chat_history("me", limit=scan_limit):
+        doc = getattr(msg, "document", None)
+        if not doc:
+            continue
+        name = doc.file_name or ""
+        if not name.lower().endswith(".txt"):
+            continue
+        if needle:
+            if needle in name.lower():
+                chosen = (msg, doc)
+                break
+            continue
+        caption = (msg.caption or "")
+        if name.lower() == "all.txt" and caption.startswith("ULP dump"):
+            chosen = (msg, doc)
+            break
+        if fallback is None:
+            fallback = (msg, doc)
+
+    if chosen is None:
+        chosen = fallback
+    if chosen is None:
+        return None
+
+    msg, doc = chosen
+    size = int(doc.file_size or 0)
+    if max_bytes and size > max_bytes:
+        return {"too_large": True, "size": size, "name": doc.file_name or ""}
+    result = await cl.download_media(msg, file_name=dest_path)
+    if not result or not os.path.exists(result):
+        return None
+    return {
+        "name": doc.file_name or os.path.basename(result),
+        "size": int(doc.file_size or os.path.getsize(result)),
+        "path": result,
+        "message_id": msg.id,
+        "caption": msg.caption or "",
+    }
 
 
 async def warmup_client():
