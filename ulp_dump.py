@@ -102,6 +102,11 @@ def short_hash(value: str) -> str:
 
 def _tg_client():
     """Build a Pyrogram client from env: user session first, bot session second."""
+    # Pyrogram 2.x calls asyncio.get_event_loop() at import; Python 3.14 has none.
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     from pyrogram import Client
     api_id = int(_env("TELEGRAM_API_ID", "2040"))
     api_hash = _env("TELEGRAM_API_HASH", "b18441a1ff607e10a989891a5462e627")
@@ -109,11 +114,13 @@ def _tg_client():
     bot_token = _env("TELEGRAM_BOT_TOKEN")
     if session:
         client = Client(":memory:", api_id=api_id, api_hash=api_hash,
-                        session_string=session, in_memory=True, workers=32)
+                        session_string=session, in_memory=True, workers=32,
+                        no_updates=True)
         return client, "user session"
     if bot_token:
         client = Client(":memory:", api_id=api_id, api_hash=api_hash,
-                        bot_token=bot_token, in_memory=True, workers=32)
+                        bot_token=bot_token, in_memory=True, workers=32,
+                        no_updates=True)
         return client, "bot session"
     return None, ""
 
@@ -129,7 +136,8 @@ async def tg_dump(args, raw_dir: Path) -> list[Path]:
         log("no TELEGRAM_USER_SESSION or TELEGRAM_BOT_TOKEN — run setup_session.py")
         return []
 
-    wanted = [e.lower() for e in (TXT_EXT + (ARCHIVE_EXT if args.archives else ()))]
+    wanted = tuple(e.lower() for e in
+                   (TXT_EXT + (ARCHIVE_EXT if args.archives else ())))
     saved: list[Path] = []
 
     await client.start()
