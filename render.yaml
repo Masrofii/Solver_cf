@@ -1,0 +1,25 @@
+services:
+  - type: cron
+    name: ulp-dump
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    schedule: "0 */6 * * *"
+    dockerfilePath: ./Dockerfile
+    dockerCommand: >-
+      python -u ulp_dump.py all --chat me --out /tmp/ulp_dump
+      --send-to me
+    autoDeploy: true
+    envVars:
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: TELEGRAM_API_HASH
+        sync: false
+      - key: TELEGRAM_USER_SESSION
+        sync: false
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_NAME
+        sync: false
+      - key: RENDER_SERVICE_ID
+        sync: false

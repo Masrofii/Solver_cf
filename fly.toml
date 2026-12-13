@@ -1,0 +1,13 @@
+app = "ulp-combo-bot"
+primary_region = "mia"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[mounts]
+  source = "ulpbot_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1024mb"

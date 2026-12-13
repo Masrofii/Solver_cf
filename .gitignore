@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.session
+*.session-journal
+keys.db
+keys.db-wal
+keys.db-shm
+keys_db.json.imported
+addr_config.json
+ulp_dump/
+/tmp/
+*.pkl
+.env
