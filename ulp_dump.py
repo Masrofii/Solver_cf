@@ -252,7 +252,19 @@ async def tg_send(files: list[Path], targets: list[str]) -> int:
     await client.start()
     try:
         for chat in targets:
+            existing: set[tuple[str, int]] = set()
+            try:
+                async for msg in client.get_chat_history(chat, limit=10):
+                    doc = getattr(msg, "document", None)
+                    if doc and getattr(doc, "file_name", None):
+                        existing.add((doc.file_name, int(doc.file_size or 0)))
+            except Exception as exc:
+                log(f"send: history check failed: {exc}")
             for f in files:
+                size = f.stat().st_size
+                if (f.name, size) in existing:
+                    log(f"send: {f.name} unchanged — skipped")
+                    continue
                 try:
                     await client.send_document(chat, document=str(f),
                                                caption=f"ULP dump — {f.name}")
