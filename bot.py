@@ -1082,8 +1082,13 @@ async def cmd_revoke(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_id(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    from keys import ADMIN_IDS as _ADM
+    role = "admin" if is_admin(uid) else "user"
+    admins = ", ".join(str(x) for x in sorted(_ADM))
     await reply_html(update.message,
-        f"{e('idcard')} 🪪 Your Telegram ID:\n<code>{uid}</code>")
+        f"{e('idcard')} 🪪 Your Telegram ID:\n<code>{uid}</code>\n"
+        f"role: <b>{role}</b>\n"
+        f"admins: <code>{admins}</code>")
 
 
 async def _require_admin(update) -> bool:
@@ -1377,14 +1382,14 @@ async def cmd_coupons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 async def cmd_dumps(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/dumps — list newest .txt files sitting in Saved Messages."""
+    """/dumps — search every chat for ULP .txt files (deduped)."""
     uid = update.effective_user.id
     gate = _access_gate(uid)
     if gate:
         await reply_html(update.message, gate)
         return
 
-    from tg_downloader import list_saved_txt, session_user_id
+    from tg_downloader import search_ulp_txt, session_user_id
 
     sid = await session_user_id()
     if not (is_admin(uid) or (sid and uid == sid)):
@@ -1392,31 +1397,58 @@ async def cmd_dumps(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "⛔ Dump commands are restricted to the dump owner account.")
         return
 
-    status = await update.message.reply_text("🔎 Reading Saved Messages…")
-    docs = await list_saved_txt()
-    if not docs:
-        await status.edit_text("📂 No .txt files found in Saved Messages.")
+    status = await update.message.reply_text(
+        "🔎 Searching all chats for ULP .txt files…\n"
+        "Channels, groups, DMs and Saved Messages — can take a minute.")
+
+    async def progress(scanned: int, found: int):
+        try:
+            await status.edit_text(
+                f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
+        except Exception:
+            pass
+
+    try:
+        rows = await search_ulp_txt(progress=progress)
+    except Exception as exc:
+        await status.edit_text(f"❌ Search failed: {esc(exc)}",
+                               parse_mode=ParseMode.HTML)
         return
 
-    lines = [f"📂 <b>Dumped .txt files</b> — {len(docs)} newest\n"]
-    for i, doc in enumerate(docs, 1):
+    ctx.user_data["dump_results"] = rows
+    if not rows:
+        await status.edit_text(
+            "📂 No <code>.txt</code> files with <b>ULP</b> in the name or "
+            "caption were found in your chats.", parse_mode=ParseMode.HTML)
+        return
+
+    lines = [f"📂 <b>ULP .txt files</b> — {len(rows)} found (deduped)\n"]
+    show = rows[:25]
+    for i, row in enumerate(show, 1):
+        name = esc(row["name"][:70])
         lines.append(
-            f"{i}. <code>{esc(doc['name'])}</code> — {doc['size'] / 1_048_576:.1f} MB")
+            f"{i}. <code>{name}</code> — {row['size'] / 1_048_576:.1f} MB\n"
+            f"    ▸ {esc(row['chat'][:40])}")
+    if len(rows) > len(show):
+        lines.append(
+            f"\n<i>Showing newest {len(show)} of {len(rows)} — "
+            "<code>/dumped &lt;name&gt;</code> also works for the rest.</i>")
     lines.append(
-        "\n<code>/dumped &lt;part of name&gt;</code> — e.g. <code>/dumped 1.3M</code>\n"
+        "\n<code>/dumped 3</code> — download &amp; extract that file\n"
+        "<code>/dumped 1.3M</code> — match by name\n"
         "<code>/dumped</code> — newest <code>ALL.txt</code> from the dump job")
     await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def cmd_dumped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/dumped [name] — pull a dumped .txt from Saved Messages and extract it."""
+    """/dumped [number|name] — download a ULP .txt and extract it."""
     uid = update.effective_user.id
     gate = _access_gate(uid)
     if gate:
         await reply_html(update.message, gate)
         return
 
-    from tg_downloader import fetch_saved_txt, session_user_id
+    from tg_downloader import download_dump, fetch_saved_txt, session_user_id
 
     sid = await session_user_id()
     if not (is_admin(uid) or (sid and uid == sid)):
@@ -1429,14 +1461,25 @@ async def cmd_dumped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "⚠️ Finish the current job or /cancel first.")
         return
 
-    match = " ".join(ctx.args).strip()
+    raw = " ".join(ctx.args).strip()
+    cached = list(ctx.user_data.get("dump_results") or [])
+    pick = None
+    if raw.isdigit():
+        idx = int(raw)
+        if 1 <= idx <= len(cached):
+            pick = cached[idx - 1]
+        else:
+            await update.message.reply_text(
+                f"❌ No dump #{idx}. Run /dumps first.")
+            return
+    elif raw and cached:
+        needle = raw.lower()
+        pick = next((r for r in cached if needle in r["name"].lower()), None)
+
     _reset(ctx)
+    if cached:
+        ctx.user_data["dump_results"] = cached
     tmp = _make_tmp(ctx)
-    label = f"<code>{esc(match)}</code>" if match else "latest <code>ALL.txt</code>"
-    status = await update.message.reply_text(
-        f"⏳ Downloading {label} from Saved Messages…\n"
-        "Large files can take a minute.",
-        parse_mode=ParseMode.HTML)
 
     dest = os.path.join(tmp, "saved_dump.txt")
     try:
@@ -1444,8 +1487,22 @@ async def cmd_dumped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except OSError:
         free = 0
     budget = max(0, free - DISK_RESERVE) if free else 0
+
+    if pick:
+        label = (f"<code>{esc(pick['name'][:60])}</code>\n"
+                 f"from {esc(pick['chat'][:40])}")
+    else:
+        label = f"<code>{esc(raw)}</code> from Saved Messages" if raw \
+            else "latest <code>ALL.txt</code> from Saved Messages"
+    status = await update.message.reply_text(
+        f"⏳ Downloading {label}…\nLarge files can take a minute.",
+        parse_mode=ParseMode.HTML)
+
     try:
-        info = await fetch_saved_txt(match, dest, max_bytes=budget)
+        if pick:
+            info = await download_dump(pick, dest, max_bytes=budget)
+        else:
+            info = await fetch_saved_txt(raw, dest, max_bytes=budget)
     except Exception as exc:
         await status.edit_text(f"❌ Download failed: {esc(exc)}",
                                parse_mode=ParseMode.HTML)
@@ -1453,7 +1510,9 @@ async def cmd_dumped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if not info:
-        await status.edit_text("❌ No matching .txt file in Saved Messages.")
+        await status.edit_text(
+            "❌ No matching .txt file found. Try /dumps for the list.",
+            parse_mode=ParseMode.HTML)
         _reset(ctx)
         return
 
@@ -3692,7 +3751,7 @@ def main():
                 break   # non-conflict error — proceed anyway
 
     app.post_init = post_init
-    logger.info("Bot starting…")
+    logger.info("Bot starting… admins=%s", sorted(ADMIN_IDS))
     # Python 3.14 removed the implicit main-thread event loop; PTB 21.x still
     # calls asyncio.get_event_loop() inside run_polling().
     try:

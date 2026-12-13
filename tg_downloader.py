@@ -26,7 +26,7 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-from pyrogram import Client
+from pyrogram import Client, enums
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +375,105 @@ async def fetch_saved_txt(match: str, dest_path: str, scan_limit: int = 1000,
     result = await cl.download_media(msg, file_name=dest_path)
     if not result or not os.path.exists(result):
         return None
+    return {
+        "name": doc.file_name or os.path.basename(result),
+        "size": int(doc.file_size or os.path.getsize(result)),
+        "path": result,
+        "message_id": msg.id,
+        "caption": msg.caption or "",
+    }
+
+
+def _chat_label(chat) -> str:
+    title = getattr(chat, "title", None) or getattr(chat, "first_name", None)
+    if title:
+        return str(title)
+    username = getattr(chat, "username", None)
+    return f"@{username}" if username else str(chat.id)
+
+
+async def search_ulp_txt(max_dialogs: int = 400, per_chat: int = 30,
+                         max_results: int = 100, progress=None) -> list[dict]:
+    """Search every chat (channels, groups, DMs, Saved Messages) for .txt
+    documents whose name (or caption) mentions ULP. Deduplicated.
+
+    progress(scanned_chats, found) is awaited every 20 chats if provided.
+    """
+    cl = await _get_user_client()
+    if not cl:
+        return []
+
+    found: dict[str, dict] = {}
+    scanned = 0
+    async for dialog in cl.get_dialogs(limit=max_dialogs):
+        chat = dialog.chat
+        if chat.type == enums.ChatType.BOT:
+            continue
+        scanned += 1
+        if progress and scanned % 20 == 0:
+            try:
+                await progress(scanned, len(found))
+            except Exception:
+                pass
+        hits = 0
+        try:
+            async for msg in cl.search_messages(
+                    chat.id, query="ulp",
+                    filter=enums.MessagesFilter.DOCUMENT,
+                    limit=max(per_chat * 3, per_chat)):
+                doc = getattr(msg, "document", None)
+                if not doc:
+                    continue
+                name = doc.file_name or ""
+                if not name.lower().endswith(".txt"):
+                    continue
+                caption = msg.caption or ""
+                if "ulp" not in name.lower() and "ulp" not in caption.lower():
+                    continue
+                key = doc.file_unique_id or f"{name.lower()}|{doc.file_size}"
+                if key in found:
+                    continue
+                try:
+                    chat_id = msg.chat.id
+                except Exception:
+                    chat_id = chat.id
+                found[key] = {
+                    "name": name,
+                    "size": int(doc.file_size or 0),
+                    "chat_id": chat_id,
+                    "message_id": msg.id,
+                    "chat": _chat_label(chat),
+                    "date": msg.date,
+                    "caption": caption,
+                }
+                hits += 1
+                if hits >= per_chat:
+                    break
+        except Exception as exc:
+            logger.debug("search %s failed: %s", chat.id, exc)
+
+    rows = list(found.values())
+    rows.sort(key=lambda r: r["date"].timestamp() if r.get("date") else 0,
+              reverse=True)
+    return rows[:max_results]
+
+
+async def download_dump(row: dict, dest_path: str,
+                        max_bytes: int = 0) -> dict | None:
+    """Download one row produced by search_ulp_txt / list_saved_txt."""
+    cl = await _get_user_client()
+    if not cl:
+        return None
+    size = int(row.get("size") or 0)
+    if max_bytes and size > max_bytes:
+        return {"too_large": True, "size": size, "name": row.get("name", "")}
+    msg = await cl.get_messages(row["chat_id"], row["message_id"])
+    if not msg or not getattr(msg, "document", None):
+        return None
+    result = await cl.download_media(msg, file_name=dest_path)
+    if not result or not os.path.exists(result):
+        return None
+    doc = msg.document
     return {
         "name": doc.file_name or os.path.basename(result),
         "size": int(doc.file_size or os.path.getsize(result)),
