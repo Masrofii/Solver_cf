@@ -117,8 +117,9 @@ class S:
     IDLE          = "IDLE"
     WAIT_PASS     = "WAIT_PASS"       # waiting for archive password text
     WAIT_KEYWORD  = "WAIT_KEYWORD"    # waiting for keyword(s) input
+    WAIT_COMBO    = "WAIT_COMBO"      # /combo -> waiting for keyword
     BATCH         = "BATCH"           # /batch URL mode active
-    COLLECT_FILES = "COLLECT_FILES"   # /batchfiles — collecting files before processing
+    COLLECT_FILES = "COLLECT_FILES"   # /batchfiles - collecting files before processing
     ADM_GIVE_ID   = "ADM_GIVE_ID"     # admin panel: waiting for target user id
     ADM_REVOKE_ID = "ADM_REVOKE_ID"   # admin panel: waiting for target user id
     ADM_BAN_ID    = "ADM_BAN_ID"       # admin panel: waiting for target user id
@@ -173,8 +174,12 @@ def _kb_combo_mode(current: str):
             InlineKeyboardButton(f"{mark('full')}url:user:pass", callback_data="mode_full"),
         ],
         [
-            InlineKeyboardButton(f"{mark('id_pass')}id:pass", callback_data="mode_id_pass"),
+            InlineKeyboardButton(f"{mark('mail_pass')}mail:pass", callback_data="mode_mail_pass"),
+            InlineKeyboardButton(f"{mark('user_pass')}user (no @)", callback_data="mode_user_pass"),
+        ],
+        [
             InlineKeyboardButton(f"{mark('phone_pass')}phone:pass", callback_data="mode_phone_pass"),
+            InlineKeyboardButton(f"{mark('id_pass')}id:pass", callback_data="mode_id_pass"),
         ],
         [
             InlineKeyboardButton(f"{mark('all')}ALL formats", callback_data="mode_all"),
@@ -855,7 +860,13 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "📄 <b>Commands</b>\n"
         "  /start — welcome + status\n"
         "  /help — this message\n"
+        "  /combo — search the deduped ULP DB\n"
         "  /combo_mode — pick output format\n"
+        "  /apikeys — extract AI/API keys (sk-, ghp_, …)\n"
+        "  /ipports — extract IP:port (rdp/ssh/vnc/proxy)\n"
+        "  /dumps — list ULP .txt found in your chats\n"
+        "  /dumped 3 — download & extract that file\n"
+        "  /dumpdb — (admin) pull ALL ULPs into the DB\n"
         "  /logs_ulp — full ULP from stealer/log zips\n"
         "  /coupons — promo / coupon codes only\n"
         "  /batch url1 ; url2 — batch download links\n"
@@ -870,7 +881,8 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if is_admin(uid):
         text += (
             "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock\n"
-            "📂 /dumps — list dumped .txt · /dumped [name] — extract one\n"
+            "📂 /dumps — list ULP .txt · /dumped #N — extract one\n"
+            "🗄 /dumpdb — build/refresh the combo DB\n"
         )
     if msg:
         try:
@@ -1547,6 +1559,203 @@ async def cmd_dumped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+async def cmd_combo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/combo — search the deduped ULP DB by keyword."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    if not is_authorised(uid):
+        await send_plans(update.message,
+                         note="🔐 /combo DB search is a subscriber feature.")
+        return
+
+    import db_dump
+    total = db_dump.count()
+    if not total:
+        await update.message.reply_text(
+            "📂 The combo DB is still empty.\n"
+            "Run <code>/dumpdb</code> to pull all your ULP files and build it, "
+            "then search here.",
+            parse_mode=ParseMode.HTML)
+        return
+
+    ctx.user_data["combo_mode"] = "combo"
+    _set_state(ctx, S.WAIT_COMBO)
+    mode_label = "combo (any login:pass)"
+    if ctx.user_data.get("combo_mode") in ("mail_pass", "user_pass", "phone_pass", "id_pass", "full", "all"):
+        mode_label = ctx.user_data["combo_mode"]
+    await update.message.reply_text(
+        f"🔎 <b>DB search</b> — {total:,} deduped combos\n"
+        "Type a keyword (domain / email / username / brand):\n"
+        "e.g. <code>netflix</code> · <code>gmail.com</code> · <code>amazon</code>\n\n"
+        f"Current format: <code>{mode_label}</code> — change with /combo_mode",
+        parse_mode=ParseMode.HTML)
+
+
+async def cmd_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/dumpdb — pull every ULP .txt from your chats into the deduped DB."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    if not is_admin(uid):
+        await update.message.reply_text("⛔ Admin only.")
+        return
+
+    from tg_downloader import search_ulp_txt, download_dump
+    import db_dump
+
+    status = await update.message.reply_text(
+        "⏳ Searching all chats for ULP .txt…\n"
+        "(channels, groups, DMs, Saved Messages)")
+
+    async def progress(scanned: int, found: int):
+        try:
+            await status.edit_text(
+                f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
+        except Exception:
+            pass
+
+    try:
+        rows = await search_ulp_txt(max_dialogs=400, max_results=400, progress=progress)
+    except Exception as exc:
+        await status.edit_text(f"❌ Search failed: {esc(exc)}",
+                               parse_mode=ParseMode.HTML)
+        return
+
+    if not rows:
+        await status.edit_text("📂 No ULP .txt files found in your chats.",
+                               parse_mode=ParseMode.HTML)
+        return
+
+    tmp = _make_tmp(ctx)
+    dl_dir = os.path.join(tmp, "dbdump")
+    os.makedirs(dl_dir, exist_ok=True)
+
+    try:
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+    except OSError:
+        free = 0
+    budget = max(0, free - DISK_RESERVE) if free else 0
+
+    await status.edit_text(
+        f"⏳ Downloading {len(rows)} ULP files into the DB…\n"
+        "Skipping anything too big for the disk. This can take a while.",
+        parse_mode=ParseMode.HTML)
+
+    added = 0
+    done = 0
+    for row in rows:
+        done += 1
+        if done % 10 == 0:
+            try:
+                await status.edit_text(
+                    f"⏳ {done}/{len(rows)} files — {added:,} new combos so far…")
+            except Exception:
+                pass
+        name = os.path.basename(row["name"] or "dump.txt")
+        dest = os.path.join(dl_dir, f"{done}_{name}")
+        try:
+            info = await download_dump(row, dest, max_bytes=budget)
+        except Exception:
+            continue
+        if not info or info.get("too_large"):
+            continue
+        try:
+            r = db_dump.insert_files([info["path"]], tag=row["name"])
+            added += r["added"]
+        except Exception:
+            pass
+        try:
+            os.remove(info["path"])
+        except OSError:
+            pass
+
+    total = db_dump.count()
+    try:
+        shutil.rmtree(dl_dir, ignore_errors=True)
+    except Exception:
+        pass
+    await status.edit_text(
+        f"✅ <b>DB updated</b>\n"
+        f"Scanned {len(rows)} files · {added:,} new combos added\n"
+        f"Total unique in DB: <b>{total:,}</b>\n\n"
+        "Search it with <code>/combo</code>.",
+        parse_mode=ParseMode.HTML)
+
+
+async def cmd_apikeys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Extract AI/API keys (sk-…, ghp_…, etc.) from the combo DB."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    if not is_authorised(uid):
+        await send_plans(update.message)
+        return
+    import db_dump
+    status = await update.message.reply_text("🔑 Scanning DB for API keys…")
+    try:
+        lines = await asyncio.to_thread(db_dump.search, "", None, 200_000, "combo")
+        keys  = await asyncio.to_thread(db_dump.extract_api_keys, lines, 5000)
+    except Exception as exc:
+        await status.edit_text(f"❌ API key scan failed: {esc(exc)}",
+                               parse_mode=ParseMode.HTML)
+        return
+    if not keys:
+        await status.edit_text("🔑 No API keys found in the DB.")
+        return
+    out = "\n".join(keys)
+    if len(out) > 40000:
+        out = out[:40000] + "\n…(truncated)"
+    fname = "api_keys.txt"
+    await status.edit_text(f"✅ {len(keys):,} API keys")
+    await ctx.bot.send_document(
+        chat_id=update.effective_chat.id,
+        document=io.BytesIO(out.encode()),
+        filename=fname,
+        caption=f"🔑 {len(keys):,} API keys (deduped)",
+    )
+
+
+async def cmd_ipports(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Extract IP:port rows (rdp/3389, ssh/22, vnc/5900, proxies) from DB."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    if not is_authorised(uid):
+        await send_plans(update.message)
+        return
+    import db_dump
+    status = await update.message.reply_text("🌐 Scanning DB for IP:port rows…")
+    try:
+        lines = await asyncio.to_thread(db_dump.search, "", None, 200_000, "combo")
+        ips   = await asyncio.to_thread(db_dump.extract_ip_ports, lines, 5000)
+    except Exception as exc:
+        await status.edit_text(f"❌ IP:port scan failed: {esc(exc)}",
+                               parse_mode=ParseMode.HTML)
+        return
+    if not ips:
+        await status.edit_text("🌐 No IP:port rows found in the DB.")
+        return
+    out = "\n".join(ips)
+    if len(out) > 40000:
+        out = out[:40000] + "\n…(truncated)"
+    await status.edit_text(f"✅ {len(ips):,} IP:port entries")
+    await ctx.bot.send_document(
+        chat_id=update.effective_chat.id,
+        document=io.BytesIO(out.encode()),
+        filename="ip_ports.txt",
+        caption=f"🌐 {len(ips):,} IP:port (rdp/ssh/vnc/proxy)",
+    )
+
+
 async def cmd_combo_mode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     current = _mode(ctx)
     await update.message.reply_text(
@@ -2040,7 +2249,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if _is_multi:
             await send_plans(update.message, note="📋 Batch links is a subscriber feature.")
             return
-        if state in (S.WAIT_KEYWORD, S.WAIT_PASS, S.COLLECT_FILES):
+        if state in (S.WAIT_KEYWORD, S.WAIT_PASS, S.COLLECT_FILES, S.WAIT_COMBO):
             pass  # continuing a job already counted this session — allow
         elif _is_url:
             if not try_consume_free_use(uid):
@@ -2128,6 +2337,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # Keywords (also valid during BATCH state)
     if state in (S.WAIT_KEYWORD,):
         await _process_keywords(update, ctx, text)
+        return
+
+    # /combo keyword — search the deduped DB
+    if state == S.WAIT_COMBO:
+        await _process_combo_keyword(update, ctx, text)
         return
 
     # No active state
@@ -2881,6 +3095,47 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ── Processing ────────────────────────────────────────────────────────────────
+
+async def _process_combo_keyword(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
+    """/combo flow: keyword → DB search → send results (deduped)."""
+    import db_dump
+    kw = text.strip()
+    if not kw:
+        await update.message.reply_text("⚠️ Type a keyword, e.g. <code>netflix</code>.")
+        return
+
+    mode = _mode(ctx)
+    status = await update.message.reply_text(f"🔎 Searching DB for <code>{esc(kw)}</code>…",
+                                             parse_mode=ParseMode.HTML)
+    try:
+        rows = await asyncio.to_thread(db_dump.search, kw, None, 20_000, mode)
+    except Exception as exc:
+        await status.edit_text(f"❌ Search failed: {esc(exc)}",
+                               parse_mode=ParseMode.HTML)
+        _set_state(ctx, S.IDLE)
+        return
+
+    if not rows:
+        await status.edit_text(f"❌ No combos found for <code>{esc(kw)}</code>.",
+                               parse_mode=ParseMode.HTML)
+        _set_state(ctx, S.IDLE)
+        return
+
+    await status.edit_text(f"✅ {len(rows):,} combos for <code>{esc(kw)}</code> "
+                           f"[{mode}] — sending file…",
+                           parse_mode=ParseMode.HTML)
+    out = "\n".join(rows)
+    if len(out) > 40000:
+        out = out[:40000] + "\n…(truncated)"
+    fname = f"{kw.replace(' ', '_')[:30]}.txt"
+    await ctx.bot.send_document(
+        chat_id=update.effective_chat.id,
+        document=io.BytesIO(out.encode()),
+        filename=fname,
+        caption=f"🔎 {kw} • {len(rows):,} combos [{mode}]",
+    )
+    _set_state(ctx, S.IDLE)
+
 
 async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     """Handle typed keyword(s) — extract combos then re-show domain menu."""
@@ -3640,6 +3895,10 @@ def main():
     app.add_handler(CommandHandler("coupons",     cmd_coupons))
     app.add_handler(CommandHandler("dumps",       cmd_dumps))
     app.add_handler(CommandHandler("dumped",      cmd_dumped))
+    app.add_handler(CommandHandler("combo",       cmd_combo))
+    app.add_handler(CommandHandler("dumpdb",      cmd_dumpdb))
+    app.add_handler(CommandHandler("apikeys",     cmd_apikeys))
+    app.add_handler(CommandHandler("ipports",     cmd_ipports))
     app.add_handler(CommandHandler("cancel",      cmd_cancel))
     app.add_handler(CommandHandler("login",       cmd_login))
     app.add_handler(CommandHandler("id",          cmd_id))
