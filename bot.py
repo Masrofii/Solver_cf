@@ -1605,70 +1605,99 @@ async def cmd_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ Admin only.")
         return
 
-    from tg_downloader import search_ulp_txt, download_dump
     import db_dump
+    if ctx.user_data.get("_dumpdb_task") and not ctx.user_data["_dumpdb_task"].done():
+        await update.message.reply_text("⏳ A DB build is already running.")
+        return
 
-    status = await update.message.reply_text(
-        "⏳ Searching all chats for ULP .txt…\n"
-        "(channels, groups, DMs, Saved Messages)")
+    status = await update.message.reply_text("⏳ Searching all chats for ULP .txt…")
+    task = asyncio.create_task(_run_dumpdb(update, ctx, status))
+    ctx.user_data["_dumpdb_task"] = task
+
+
+async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status):
+    """Background: search chats, download within disk budget, insert into DB."""
+    import db_dump
+    from tg_downloader import search_ulp_txt, download_dump
 
     async def progress(scanned: int, found: int):
         try:
-            await status.edit_text(
-                f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
+            await status.edit_text(f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
         except Exception:
             pass
 
     try:
         rows = await search_ulp_txt(max_dialogs=400, max_results=400, progress=progress)
     except Exception as exc:
-        await status.edit_text(f"❌ Search failed: {esc(exc)}",
-                               parse_mode=ParseMode.HTML)
+        try:
+            await status.edit_text(f"❌ Search failed: {esc(exc)}",
+                                   parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
         return
 
     if not rows:
-        await status.edit_text("📂 No ULP .txt files found in your chats.",
-                               parse_mode=ParseMode.HTML)
+        try:
+            await status.edit_text("📂 No ULP .txt files found in your chats.",
+                                   parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
         return
 
     tmp = _make_tmp(ctx)
     dl_dir = os.path.join(tmp, "dbdump")
     os.makedirs(dl_dir, exist_ok=True)
-
     try:
         free = shutil.disk_usage(tempfile.gettempdir()).free
     except OSError:
         free = 0
     budget = max(0, free - DISK_RESERVE) if free else 0
+    # Keep total ingestion under a sane bound for a starter worker: ~1 GB.
+    if not budget:
+        budget = 512 * 1024 * 1024
+    budget = min(budget, 1024 * 1024 * 1024)
+    per_file = 256 * 1024 * 1024
 
-    await status.edit_text(
-        f"⏳ Downloading {len(rows)} ULP files into the DB…\n"
-        "Skipping anything too big for the disk. This can take a while.",
-        parse_mode=ParseMode.HTML)
+    try:
+        await status.edit_text(
+            f"⏳ Downloading ULP files into the DB…\n"
+            f"Budget: {budget / 1_048_576:.0f} MB · skipping bigger files.\n"
+            f"This runs in the background — you can keep using the bot.")
+    except Exception:
+        pass
 
     added = 0
     done = 0
+    used = 0
+    skipped_big = 0
     for row in rows:
+        size = int(row.get("size") or 0)
+        if size > per_file or used + size > budget:
+            skipped_big += 1
+            continue
         done += 1
         if done % 10 == 0:
             try:
                 await status.edit_text(
-                    f"⏳ {done}/{len(rows)} files — {added:,} new combos so far…")
+                    f"⏳ {done}/{len(rows)} scanned · {added:,} new combos · "
+                    f"{used / 1_048_576:.0f} MB used…")
             except Exception:
                 pass
         name = os.path.basename(row["name"] or "dump.txt")
         dest = os.path.join(dl_dir, f"{done}_{name}")
         try:
-            info = await download_dump(row, dest, max_bytes=budget)
+            info = await download_dump(row, dest, max_bytes=per_file)
         except Exception:
             continue
         if not info or info.get("too_large"):
+            skipped_big += 1
             continue
         try:
             r = db_dump.insert_files([info["path"]], tag=row["name"])
             added += r["added"]
         except Exception:
             pass
+        used += size
         try:
             os.remove(info["path"])
         except OSError:
@@ -1679,12 +1708,16 @@ async def cmd_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         shutil.rmtree(dl_dir, ignore_errors=True)
     except Exception:
         pass
-    await status.edit_text(
-        f"✅ <b>DB updated</b>\n"
-        f"Scanned {len(rows)} files · {added:,} new combos added\n"
-        f"Total unique in DB: <b>{total:,}</b>\n\n"
-        "Search it with <code>/combo</code>.",
-        parse_mode=ParseMode.HTML)
+    try:
+        await status.edit_text(
+            f"✅ <b>DB updated</b>\n"
+            f"{done} files ingested · {added:,} new combos · "
+            f"{skipped_big} skipped (too big)\n"
+            f"Total unique in DB: <b>{total:,}</b>\n\n"
+            f"Search it with <code>/combo</code>.",
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
 
 
 async def cmd_apikeys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3829,6 +3862,48 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+async def _startup_seed_db(application):
+    """Seed the combo DB on boot if it's empty: pull the newest ALL.txt plus a
+    few small dumps from Saved Messages so /combo always has data."""
+    import db_dump
+    try:
+        if db_dump.count() > 0:
+            return
+        from tg_downloader import list_saved_txt, download_dump
+        logger.info("DB empty — seeding from Saved Messages…")
+        docs = await list_saved_txt(8)
+        tmp = tempfile.mkdtemp(prefix="dbseed_")
+        added = 0
+        for i, d in enumerate(docs):
+            if int(d.get("size") or 0) > 150 * 1024 * 1024:
+                continue
+            row = dict(d, chat_id="me", chat="me")
+            dest = os.path.join(tmp, f"seed{i}.txt")
+            try:
+                info = await download_dump(row, dest)
+            except Exception:
+                continue
+            if not info or info.get("too_large"):
+                continue
+            try:
+                r = db_dump.insert_files([info["path"]], tag=d.get("name", "saved"))
+                added += r["added"]
+            except Exception as exc:
+                logger.warning("seed insert failed: %s", exc)
+            try:
+                os.remove(info["path"])
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
+        logger.info("DB seeded: %s combos added, total=%s", added,
+                    db_dump.count())
+    except Exception as exc:
+        logger.warning("DB seed failed: %s", exc)
+
+
 def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
@@ -3922,6 +3997,7 @@ def main():
             logger.info("Bot username set: @%s", me.username)
         asyncio.create_task(warmup_client())   # warm up MTProto in background
         asyncio.create_task(payment_poller(application))   # auto-activate crypto payments
+        asyncio.create_task(_startup_seed_db(application))
 
         # ── Detect orphaned parallel-download state files from a previous run ──
         try:
