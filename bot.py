@@ -823,6 +823,7 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📂 ULP Dumps (/dumps)", callback_data="menu_dumps")],
         [InlineKeyboardButton("📊 DB & System Stats", callback_data="menu_stats")],
         [InlineKeyboardButton("⚙️ Output Format (/combo_mode)", callback_data="menu_mode")],
+        [InlineKeyboardButton("🎯 Snipe Red Hub #5563", callback_data="menu_snipe")],
         [InlineKeyboardButton("💎 Plans 💳", callback_data="goto_plans"),
          InlineKeyboardButton("❓ Help 📖", callback_data="goto_help")],
         [InlineKeyboardButton("👑 Admin Panel", callback_data="adm:back")],
@@ -2054,6 +2055,95 @@ async def _run_forward_dump(chat_id: int, bot, uid: int = 0, status=None):
             _DUMPDB_TASKS.pop(uid, None)
 
 
+async def _run_snipe(chat_id: int, bot, uid: int = 0, status=None,
+                     src_chat: int = -1004363569216, src_msg: int = 5563):
+    """Snipe ONE file: forward it once to the receiver bot, which downloads
+    it fast and dedupes into the DB. Single gentle action — no bulk flood."""
+    import db_dump
+    from tg_downloader import _get_user_client
+
+    async def edit(text: str, **kw):
+        if status is None:
+            return
+        try:
+            await status.edit_text(text, **kw)
+        except Exception:
+            pass
+
+    try:
+        if _FORWARD_CLIENT is None:
+            await edit("❌ Receiver bot not running.")
+            return
+        ucl = await _get_user_client()
+        if not ucl:
+            await edit("❌ User session unavailable.")
+            return
+        bot_username = os.environ.get("FORWARD_BOT_USERNAME", "Hmc_kitty_bot")
+        base_received = _FORWARD_STATS["received"]
+        base_added = _FORWARD_STATS["added"]
+        try:
+            await ucl.send_message(bot_username, "/start")
+        except Exception:
+            pass
+        await edit(f"🎯 Sniping msg <code>{src_msg}</code> → @{esc(bot_username)}…",
+                   parse_mode=ParseMode.HTML)
+        await ucl.forward_messages(bot_username, int(src_chat), [int(src_msg)])
+        await edit("📨 Forwarded. Kittty bot downloading…")
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            if _FORWARD_STATS["received"] > base_received:
+                break
+            await asyncio.sleep(3)
+        got = _FORWARD_STATS["received"] - base_received
+        added = _FORWARD_STATS["added"] - base_added
+        total = db_dump.count()
+        if got:
+            await edit(
+                f"✅ <b>Sniped!</b> bot got the file · +{added:,} combos\n"
+                f"Total in DB: <b>{total:,}</b>",
+                parse_mode=ParseMode.HTML)
+        else:
+            await edit("⚠️ Forwarded, but bot hasn't picked it up yet "
+                       "(check @Hmc_kitty_bot chat).",
+                       parse_mode=ParseMode.HTML)
+    except Exception as exc:
+        await edit(f"❌ Snipe failed: {esc(exc)}", parse_mode=ParseMode.HTML)
+    finally:
+        if uid:
+            _DUMPDB_TASKS.pop(uid, None)
+
+
+async def cmd_snipe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/snipe [msg_id] — snipe one Red Hub file via the receiver bot."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    if not is_admin(uid):
+        await update.message.reply_text("⛔ Admin only.")
+        return
+    if _FORWARD_CLIENT is None:
+        await update.message.reply_text(
+            "📨 Receiver bot not running (FORWARD_BOT_TOKEN not set).")
+        return
+    if uid in _DUMPDB_TASKS and not _DUMPDB_TASKS[uid].done():
+        await update.message.reply_text("⏳ A job is already running.")
+        return
+    src_msg = 5563
+    if ctx.args:
+        try:
+            src_msg = int(ctx.args[0])
+        except ValueError:
+            await update.message.reply_text("Usage: /snipe <msg_id> (default 5563)")
+            return
+    status = await update.message.reply_text("🎯 Sniping…")
+    task = asyncio.create_task(_run_snipe(
+        update.effective_chat.id, ctx.application.bot, uid, status,
+        -1004363569216, src_msg))
+    _DUMPDB_TASKS[uid] = task
+
+
 async def cmd_apikeys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Extract AI/API keys (sk-…, ghp_…, etc.) from the combo DB."""
     uid = update.effective_user.id
@@ -3138,6 +3228,24 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             q.message.chat.id, "📨 Forwarding ULPs to receiver bot…")
         task = asyncio.create_task(_run_forward_dump(
             q.message.chat.id, ctx.application.bot, q.from_user.id, status_msg))
+        _DUMPDB_TASKS[q.from_user.id] = task
+        return
+    if data == "menu_snipe":
+        if not is_admin(q.from_user.id):
+            await _safe_answer(q, "⛔ Admin only.", show_alert=True)
+            return
+        if _FORWARD_CLIENT is None:
+            await _safe_answer(q, "📨 Receiver bot not running.", show_alert=True)
+            return
+        if q.from_user.id in _DUMPDB_TASKS and not _DUMPDB_TASKS[q.from_user.id].done():
+            await _safe_answer(q, "⏳ A job is already running.", show_alert=True)
+            return
+        status_msg = await ctx.bot.send_message(
+            q.message.chat.id, "🎯 Sniping msg <code>5563</code>…",
+            parse_mode=ParseMode.HTML)
+        task = asyncio.create_task(_run_snipe(
+            q.message.chat.id, ctx.application.bot, q.from_user.id, status_msg,
+            -1004363569216, 5563))
         _DUMPDB_TASKS[q.from_user.id] = task
         return
     if data == "menu_main":
@@ -4610,6 +4718,7 @@ def main():
     app.add_handler(CommandHandler("combo",       cmd_combo))
     app.add_handler(CommandHandler("dumpdb",      cmd_dumpdb))
     app.add_handler(CommandHandler("forwardump",  cmd_forwardump))
+    app.add_handler(CommandHandler("snipe",       cmd_snipe))
     app.add_handler(CommandHandler("apikeys",     cmd_apikeys))
     app.add_handler(CommandHandler("keys",        cmd_keys))
     app.add_handler(CommandHandler("ipports",     cmd_ipports))
