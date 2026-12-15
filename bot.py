@@ -2175,6 +2175,18 @@ async def _load_txt_and_ask(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
             "Send a keyword to extract — e.g. `netflix`, `gmail.com`, "
             "or `all`.",
             parse_mode=ParseMode.MARKDOWN)
+        # Also add the user's own file to the searchable DB (deduped).
+        try:
+            import db_dump
+            r = await asyncio.to_thread(
+                db_dump.insert_files, [txt_path], tag=f"mydump:{file_name}")
+            if r["added"]:
+                await update.effective_message.reply_text(
+                    f"🗄 Added <b>{r['added']:,}</b> new combos from your file "
+                    f"to the DB — searchable with <code>/combo</code>.",
+                    parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
         return
 
     try:
@@ -2194,6 +2206,20 @@ async def _load_txt_and_ask(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
     ctx.user_data["lines"] = lines
     await _show_domain_menu(update.effective_message, ctx, lines, file_name,
                             batch_info=batch_info)
+    # Also add the user's own file to the searchable DB (deduped).
+    try:
+        import db_dump
+        if db_dump.count() >= 0:
+            r = await asyncio.to_thread(
+                db_dump.insert_files, [txt_path], tag=f"mydump:{file_name}")
+            if r["added"]:
+                n = r["added"]
+                await update.effective_message.reply_text(
+                    f"🗄 Added <b>{n:,}</b> new combos from your file to the DB — "
+                    f"searchable with <code>/combo</code>.",
+                    parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
 
 
 async def _show_domain_menu(msg, ctx: ContextTypes.DEFAULT_TYPE,
