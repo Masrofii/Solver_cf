@@ -39,10 +39,17 @@ async def scan_channel(channel: str, db) -> int:
     if not cl:
         log("no user client — cannot scan")
         return 0
+    # Resolve the peer first (numeric -100… ids need Telegram to know them)
+    try:
+        peer = await cl.resolve_peer(channel)
+    except Exception as exc:
+        log(f"scan {channel} resolve failed: {str(exc)[:120]}")
+        # fall back to history without resolving (may still work for joins)
+        peer = channel
     rows = []
     seen = 0
     try:
-        async for msg in cl.get_chat_history(channel, limit=SCAN_LIMIT):
+        async for msg in cl.get_chat_history(peer, limit=SCAN_LIMIT):
             seen += 1
             doc = getattr(msg, "document", None)
             if not doc:
