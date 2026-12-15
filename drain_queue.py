@@ -96,11 +96,9 @@ async def scan_channel(channel, db) -> int:
         log("no user client — cannot scan")
         return 0
     peer = await ensure_joined(cl, str(channel))
-    # Resolve peer object when possible (primes access hash for downloads)
-    try:
-        peer_obj = await cl.resolve_peer(peer)
-    except Exception:
-        peer_obj = peer
+    # NOTE: pass the plain int/str id to search/history — passing an
+    # InputPeer object triggers "type 'InputPeerChannel' is not supported".
+    peer_obj = peer
     rows: dict[str, dict] = {}
     seen = 0
 
@@ -213,7 +211,8 @@ async def main() -> None:
             failed += 1
             return
         try:
-            r = db_dump.insert_files([info["path"]], tag=row.get("name", ""))
+            r = await asyncio.to_thread(
+                db_dump.insert_files, [info["path"]], tag=row.get("name", ""))
             added += r["added"]
         except Exception as exc:
             failed += 1

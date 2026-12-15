@@ -1829,7 +1829,8 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
         if not info or info.get("too_large"):
             return
         try:
-            r = db_dump.insert_files([info["path"]], tag=row["name"])
+            r = await asyncio.to_thread(
+                db_dump.insert_files, [info["path"]], tag=row["name"])
             added += r["added"]
         except Exception:
             failed += 1
@@ -4302,7 +4303,8 @@ async def _drain_queue(bot, rows, workers: int = 4):
         if not info or info.get("too_large"):
             return
         try:
-            r = db_dump.insert_files([info["path"]], tag=row.get("name", ""))
+            r = await asyncio.to_thread(
+                db_dump.insert_files, [info["path"]], tag=row.get("name", ""))
             added += r["added"]
         except Exception:
             failed += 1
