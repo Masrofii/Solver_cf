@@ -512,31 +512,39 @@ def extract_ip_ports(lines, limit: int = 5000):
 
 # ── stats ─────────────────────────────────────────────────────────────────────
 
-def stats(db_path: str = COMBO_DB) -> dict:
+_STATS_CACHE: dict = {}
+
+
+def stats(db_path: str = COMBO_DB, refresh: bool = False) -> dict:
+    """Fast stats. Heavy per-source breakdown is cached ~60s; counts are cheap."""
+    import time as _t
+    cached = _STATS_CACHE.get(db_path)
+    if cached and not refresh and _t.time() - cached.get("ts", 0) < 60:
+        return cached["data"]
     con = connect(db_path)
     try:
         total = con.execute("SELECT COUNT(*) FROM combos").fetchone()[0]
-        srcs = dict(con.execute(
-            "SELECT src, COUNT(*) FROM combos GROUP BY src ORDER BY 2 DESC LIMIT 12"))
         ingested = con.execute("SELECT COUNT(*) FROM ingested").fetchone()[0]
         combos_now = con.execute(
             "SELECT COUNT(*) FROM combos WHERE added >= ?",
             (time.time() - 86400,)).fetchone()[0]
-        top_src = con.execute(
+        top = con.execute(
             "SELECT src, COUNT(*) c FROM combos GROUP BY src ORDER BY c DESC LIMIT 1")
-        top = top_src.fetchone()
+        top_src = top.fetchone()
         by_src = dict(con.execute(
             "SELECT src, COUNT(*) FROM combos GROUP BY src ORDER BY 2 DESC LIMIT 12"))
     finally:
         con.close()
-    return {
+    data = {
         "total": total,
-        "sources": srcs,
+        "sources": by_src,
         "ingested": ingested,
         "added_today": combos_now,
-        "top_source": top[0] if top else "",
+        "top_source": top_src[0] if top_src else "",
         "by_source": by_src,
     }
+    _STATS_CACHE[db_path] = {"ts": time.time(), "data": data}
+    return data
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

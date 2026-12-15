@@ -878,7 +878,20 @@ async def cmd_stats(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if gate:
         await reply_html(update.message, gate)
         return
-    await reply_html(update.message, _stats_text())
+    msg = await update.message.reply_text("📊 Computing dashboard…")
+    try:
+        text = await asyncio.to_thread(_stats_text)
+    except Exception as exc:
+        try:
+            await msg.edit_text(f"❌ Stats failed: {esc(exc)}",
+                                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+    try:
+        await msg.edit_text(text, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2889,7 +2902,9 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if data == "menu_stats":
         try:
-            await q.edit_message_text(_stats_text(), parse_mode=ParseMode.HTML)
+            await q.edit_message_text("📊 Computing dashboard…")
+            text = await asyncio.to_thread(_stats_text)
+            await q.edit_message_text(text, parse_mode=ParseMode.HTML)
         except Exception:
             pass
         return
