@@ -1625,7 +1625,7 @@ async def cmd_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
-    """Background: search chats, download within disk budget, insert into DB.
+    """Background: search chats, download NEW ULP files only, stream into DB.
     Runs detached from any Update/Context so PTB persistence never sees it."""
     import db_dump
     from tg_downloader import search_ulp_txt, download_dump
@@ -1652,7 +1652,8 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
         await edit(f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
 
     try:
-        rows = await search_ulp_txt(max_dialogs=400, max_results=400, progress=progress)
+        rows = await search_ulp_txt(max_dialogs=400, max_results=1000,
+                                    progress=progress)
     except Exception as exc:
         await edit(f"❌ Search failed: {esc(exc)}", parse_mode=ParseMode.HTML)
         if uid:
@@ -1666,6 +1667,20 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
             _DUMPDB_TASKS.pop(uid, None)
         return
 
+    # Skip files we already pulled — never re-download, never re-store.
+    fresh = [r for r in rows if not db_dump.is_ingested(r.get("unique_id") or "")]
+    skipped_done = len(rows) - len(fresh)
+    if not fresh:
+        total = db_dump.count()
+        await edit(
+            f"✅ <b>Nothing new to ingest</b>\n"
+            f"{len(rows)} ULP files found · {skipped_done} already in DB.\n"
+            f"Total unique in DB: <b>{total:,}</b>",
+            parse_mode=ParseMode.HTML)
+        if uid:
+            _DUMPDB_TASKS.pop(uid, None)
+        return
+
     tmp = tempfile.mkdtemp(prefix="dbdump_")
     dl_dir = os.path.join(tmp, "dbdump")
     os.makedirs(dl_dir, exist_ok=True)
@@ -1674,50 +1689,80 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
     except OSError:
         free = 0
     budget = max(0, free - DISK_RESERVE) if free else 0
-    # Cap total ingestion to the free disk (12c-48g box has plenty).
     if not budget:
         budget = 40 * 1024 * 1024 * 1024
     budget = min(budget, 40 * 1024 * 1024 * 1024)
     per_file = 6 * 1024 * 1024 * 1024   # single files up to 6 GB
 
     await edit(
-        f"⏳ Downloading ULP files into the DB…\n"
-        f"Budget: {budget / 1_048_576:.0f} MB · skipping bigger files.\n"
-        f"This runs in the background — you can keep using the bot.")
+        f"⏳ Downloading {len(fresh)} NEW ULP file(s) into the DB…\n"
+        f"(skipping {skipped_done} already ingested)\n"
+        f"Budget: {budget / 1_048_576:.0f} MB · running in background.")
 
     added = 0
     done = 0
     used = 0
-    skipped_big = 0
-    for row in rows:
+    failed = 0
+    workers = 4   # concurrent downloads — much faster
+
+    async def ingest_one(row):
+        nonlocal added, done, used, failed
         size = int(row.get("size") or 0)
         if size > per_file or used + size > budget:
-            skipped_big += 1
-            continue
-        done += 1
-        if done % 10 == 0:
-            await edit(
-                f"⏳ {done}/{len(rows)} scanned · {added:,} new combos · "
-                f"{used / 1_048_576:.0f} MB used…")
+            return
         name = os.path.basename(row["name"] or "dump.txt")
-        dest = os.path.join(dl_dir, f"{done}_{name}")
+        dest = os.path.join(dl_dir, f"{row['message_id']}_{name}")
         try:
             info = await download_dump(row, dest, max_bytes=per_file)
         except Exception:
-            continue
+            return
         if not info or info.get("too_large"):
-            skipped_big += 1
-            continue
+            return
         try:
             r = db_dump.insert_files([info["path"]], tag=row["name"])
             added += r["added"]
         except Exception:
-            pass
-        used += size
+            failed += 1
+            return
         try:
             os.remove(info["path"])
         except OSError:
             pass
+        # Never re-download this file again.
+        db_dump.mark_ingested(row.get("unique_id") or "",
+                              row.get("name") or "", size)
+        done += 1
+        used += size
+
+    async def worker(queue):
+        while True:
+            try:
+                row = await queue.get()
+            except Exception:
+                return
+            try:
+                await ingest_one(row)
+            finally:
+                queue.task_done()
+
+    queue = asyncio.Queue()
+    for row in fresh:
+        queue.put_nowait(row)
+    tasks = [asyncio.create_task(worker(queue)) for _ in range(workers)]
+    t0 = time.time()
+    while not queue.empty():
+        if done and done % 10 == 0:
+            await edit(
+                f"⏳ {done}/{len(fresh)} done · {added:,} new combos · "
+                f"{used / 1_048_576:.0f} MB · {time.time()-t0:.0f}s")
+        await asyncio.sleep(3)
+    # wait for workers to finish in-flight items
+    for t in tasks:
+        try:
+            await asyncio.wait_for(t, timeout=600)
+        except Exception:
+            t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
     total = db_dump.count()
     try:
@@ -1727,7 +1772,7 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
     await edit(
         f"✅ <b>DB updated</b>\n"
         f"{done} files ingested · {added:,} new combos · "
-        f"{skipped_big} skipped (too big)\n"
+        f"{failed} failed · {skipped_done} skipped (already in DB)\n"
         f"Total unique in DB: <b>{total:,}</b>\n\n"
         f"Search it with <code>/combo</code>.",
         parse_mode=ParseMode.HTML)

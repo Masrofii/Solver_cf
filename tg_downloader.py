@@ -445,6 +445,7 @@ async def search_ulp_txt(max_dialogs: int = 400, per_chat: int = 30,
                     "chat": _chat_label(chat),
                     "date": msg.date,
                     "caption": caption,
+                    "unique_id": key,
                 }
                 hits += 1
                 if hits >= per_chat:

@@ -60,7 +60,64 @@ def connect(db_path: str = COMBO_DB) -> sqlite3.Connection:
         )
     """)
     con.execute("CREATE INDEX IF NOT EXISTS idx_combos_v ON combos(v)")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS ingested (
+            unique_id   TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,
+            size        INTEGER NOT NULL,
+            ingested_at REAL NOT NULL
+        )
+    """)
     return con
+
+
+def _retry(fn, attempts: int = 5):
+    """Run fn() retrying transient SQLite 'database is locked' errors."""
+    import sqlite3 as _s
+    for i in range(attempts):
+        try:
+            return fn()
+        except _s.OperationalError as exc:
+            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                raise
+            time.sleep(0.4 * (i + 1))
+    return fn()
+
+
+def is_ingested(unique_id: str, db_path: str = COMBO_DB) -> bool:
+    """True if a Telegram file (by unique id) was already downloaded/inserted."""
+    if not unique_id:
+        return False
+    con = connect(db_path)
+    try:
+        row = _retry(lambda: con.execute(
+            "SELECT 1 FROM ingested WHERE unique_id = ?", (unique_id,)).fetchone())
+        return row is not None
+    finally:
+        con.close()
+
+
+def mark_ingested(unique_id: str, name: str, size: int,
+                  db_path: str = COMBO_DB) -> None:
+    if not unique_id:
+        return
+    con = connect(db_path)
+    try:
+        _retry(lambda: con.execute(
+            "INSERT OR IGNORE INTO ingested (unique_id, name, size, ingested_at) "
+            "VALUES (?,?,?,?)", (unique_id, name or "", int(size or 0), time.time())))
+        _retry(con.commit)
+    finally:
+        con.close()
+
+
+def ingested_count(db_path: str = COMBO_DB) -> int:
+    con = connect(db_path)
+    try:
+        return _retry(lambda: con.execute(
+            "SELECT COUNT(*) FROM ingested").fetchone()[0])
+    finally:
+        con.close()
 
 
 def count(db_path: str = COMBO_DB) -> int:
@@ -79,6 +136,15 @@ def insert_files(files, db_path: str = COMBO_DB, tag: str = "", progress=None):
     try:
         lines = added = 0
         batch: list[tuple] = []
+
+        def flush(b):
+            nonlocal added
+            added += len(b)
+            _retry(lambda: con.executemany(
+                """INSERT INTO combos (k, v, src, added) VALUES (?,?,?,?)
+                   ON CONFLICT(k) DO UPDATE SET
+                   n = combos.n + 1""", b))
+
         for path in files:
             try:
                 for item in combo.iter_all_from_file(str(path), full_line=False):
@@ -86,20 +152,13 @@ def insert_files(files, db_path: str = COMBO_DB, tag: str = "", progress=None):
                     batch.append((item.lower(), item, tag or os.path.basename(path),
                                   time.time()))
                     if len(batch) >= 5000:
-                        con.executemany(
-                            """INSERT INTO combos (k, v, src, added) VALUES (?,?,?,?)
-                               ON CONFLICT(k) DO UPDATE SET
-                               n = combos.n + 1""", batch)
-                        added += len(batch)
+                        flush(batch)
                         batch = []
             except Exception as exc:
                 print(f"[db] {path} failed: {exc}", file=sys.stderr)
         if batch:
-            con.executemany(
-                """INSERT INTO combos (k, v, src, added) VALUES (?,?,?,?)
-                   ON CONFLICT(k) DO UPDATE SET n = combos.n + 1""", batch)
-            added += len(batch)
-        con.commit()
+            flush(batch)
+        _retry(con.commit)
     finally:
         con.close()
     total = count(db_path)
