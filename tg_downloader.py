@@ -529,6 +529,38 @@ async def download_dump(row: dict, dest_path: str,
     }
 
 
+async def fetch_and_ingest(client, msg, tag: str = "forward") -> int:
+    """Download a document message with `client` into the DB (deduped).
+    Returns number of rows added (0 on failure). Used by the forward bot."""
+    doc = getattr(msg, "document", None)
+    if not doc:
+        return 0
+    import tempfile as _tf
+    base = "/data" if os.path.isdir("/data") else _tf.gettempdir()
+    fd, dest = tempfile.mkstemp(prefix="fwd_", suffix=".txt", dir=base)
+    os.close(fd)
+    try:
+        result = await client.download_media(msg, file_name=dest)
+        if not result or not os.path.exists(result):
+            return 0
+        import db_dump
+        r = await asyncio.to_thread(db_dump.insert_files, [result], tag=tag)
+        uid = getattr(doc, "file_unique_id", "") or ""
+        if uid:
+            db_dump.mark_ingested(uid, doc.file_name or "", int(doc.file_size or 0))
+            db_dump.mark_queue_done(uid)
+        return int(r.get("added", 0))
+    except Exception as exc:
+        logger.warning("fetch_and_ingest failed: %s", exc)
+        return 0
+    finally:
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+        except OSError:
+            pass
+
+
 async def warmup_client():
     global _USER_SESSION_UID
     try:

@@ -106,6 +106,11 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # user_data — PicklePersistence cannot serialize asyncio.Task objects).
 _DUMPDB_TASKS: dict[int, asyncio.Task] = {}
 
+# Forward-receiver bot (dedicated fast MTProto client, e.g. @Hmc_kitty_bot).
+# The user session forwards channel files to it; it downloads + dedupes.
+_FORWARD_CLIENT = None
+_FORWARD_STATS = {"received": 0, "added": 0, "last_at": 0.0}
+
 MAX_TG_FILE    = 20 * 1024 * 1024       # 20 MB Telegram Bot-API limit
 MAX_LINK_MB    = 500
 MAX_FILE_BYTES = 200 * 1024 ** 3        # 200 GB hard cap per file
@@ -1893,6 +1898,162 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
         _DUMPDB_TASKS.pop(uid, None)
 
 
+async def _start_forward_receiver():
+    """Start the dedicated receiver bot client (fast downloads, own session)."""
+    global _FORWARD_CLIENT
+    token = os.environ.get("FORWARD_BOT_TOKEN", "").strip()
+    if not token:
+        return
+    try:
+        from pyrogram import Client, filters
+        from tg_downloader import fetch_and_ingest
+        sem = asyncio.Semaphore(4)
+
+        client = Client(
+            "fwd_recv",
+            api_id=int(os.environ.get("TELEGRAM_API_ID", "2040")),
+            api_hash=os.environ.get("TELEGRAM_API_HASH", ""),
+            bot_token=token,
+            no_updates=False,
+            workers=64,
+            max_concurrent_transmissions=20,
+        )
+
+        @client.on_message(filters.document)
+        async def _on_doc(c, msg):
+            try:
+                if msg.from_user and msg.from_user.id not in ADMIN_IDS:
+                    return
+                async with sem:
+                    n = await fetch_and_ingest(c, msg, tag="forward:kitty")
+                _FORWARD_STATS["received"] += 1
+                _FORWARD_STATS["added"] += n
+                _FORWARD_STATS["last_at"] = time.time()
+            except Exception as exc:
+                logger.warning("forward receiver: %s", exc)
+
+        await client.start()
+        _FORWARD_CLIENT = client
+        me = await client.get_me()
+        logger.info("Forward receiver up: @%s (%s)", me.username, me.id)
+    except Exception as exc:
+        logger.warning("Forward receiver failed to start: %s", exc)
+
+
+async def cmd_forwardump(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/forwardump — forward queued ULPs to the kitty bot, it downloads them."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    if not is_admin(uid):
+        await update.message.reply_text("⛔ Admin only.")
+        return
+    if _FORWARD_CLIENT is None:
+        await update.message.reply_text(
+            "📨 Forward receiver not running (FORWARD_BOT_TOKEN not set).")
+        return
+    if uid in _DUMPDB_TASKS and not _DUMPDB_TASKS[uid].done():
+        await update.message.reply_text("⏳ A DB build is already running.")
+        return
+    status = await update.message.reply_text("📨 Forwarding ULPs to receiver bot…")
+    task = asyncio.create_task(_run_forward_dump(
+        update.effective_chat.id, ctx.application.bot, uid, status))
+    _DUMPDB_TASKS[uid] = task
+
+
+async def _run_forward_dump(chat_id: int, bot, uid: int = 0, status=None):
+    """Forward pending ULP files to the receiver bot; it downloads+dedupes."""
+    import db_dump
+    import drain_queue as dq
+    from tg_downloader import _get_user_client
+
+    async def edit(text: str, **kw):
+        if status is None:
+            return
+        try:
+            await status.edit_text(text, **kw)
+        except Exception:
+            pass
+
+    try:
+        if _FORWARD_CLIENT is None:
+            await edit("❌ Forward receiver not running.")
+            return
+        ucl = await _get_user_client()
+        if not ucl:
+            await edit("❌ User session unavailable.")
+            return
+        bot_username = os.environ.get("FORWARD_BOT_USERNAME", "Hmc_kitty_bot")
+
+        # harvest Red Hub + numeric channel (deduped by metadata)
+        for chat in await dq.find_channels(ucl, "Red Hub"):
+            await dq.scan_channel(chat.id, db_dump)
+        await dq.scan_channel(-1004363569216, db_dump)
+
+        pending = db_dump.pending_queue(limit=20000)
+        if not pending:
+            await edit("📂 Queue empty — nothing to forward.",
+                       parse_mode=ParseMode.HTML)
+            return
+        try:
+            await ucl.send_message(bot_username, "/start")
+        except Exception:
+            pass
+
+        base_received = _FORWARD_STATS["received"]
+        by_chat: dict[str, list[dict]] = {}
+        for row in pending:
+            by_chat.setdefault(str(row.get("chat_id")), []).append(row)
+
+        forwarded = 0
+        for cid, rows in by_chat.items():
+            try:
+                from_chat = int(cid)
+            except Exception:
+                from_chat = cid
+            for i in range(0, len(rows), 100):
+                chunk = rows[i:i + 100]
+                ids = [int(r["message_id"]) for r in chunk]
+                try:
+                    await ucl.forward_messages(bot_username, from_chat, ids)
+                    forwarded += len(ids)
+                    if forwarded % 200 == 0:
+                        await edit(
+                            f"📨 Forwarded {forwarded}/{len(pending)} · "
+                            f"bot received {_FORWARD_STATS['received'] - base_received}…")
+                except Exception as exc:
+                    logger.warning("forward batch failed: %s", exc)
+                await asyncio.sleep(1)
+
+        await edit(f"📨 {forwarded} forwarded — waiting for bot downloads…")
+        deadline = time.time() + 3600
+        while time.time() < deadline:
+            got = _FORWARD_STATS["received"] - base_received
+            if got >= forwarded:
+                break
+            if forwarded and time.time() - _FORWARD_STATS["last_at"] > 240 and got:
+                break
+            await asyncio.sleep(10)
+
+        qs = db_dump.queue_stats()
+        ts = db_dump.stats()
+        await edit(
+            f"✅ <b>Forward dump done</b>\n"
+            f"Forwarded {forwarded} · bot received "
+            f"{_FORWARD_STATS['received'] - base_received} · "
+            f"+{_FORWARD_STATS['added']:,} combos received\n"
+            f"Queue left: {qs.get('queued', 0)} · Total: <b>{ts['total']:,}</b>",
+            parse_mode=ParseMode.HTML)
+    except Exception as exc:
+        await edit(f"❌ Forward dump failed: {esc(exc)}",
+                   parse_mode=ParseMode.HTML)
+    finally:
+        if uid:
+            _DUMPDB_TASKS.pop(uid, None)
+
+
 async def cmd_apikeys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Extract AI/API keys (sk-…, ghp_…, etc.) from the combo DB."""
     uid = update.effective_user.id
@@ -2929,6 +3090,7 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lines.append("\n<code>/dumped 3</code> — download & extract")
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("📥 Dump ALL into DB", callback_data="menu_dumpdb")],
+            [InlineKeyboardButton("📨 Forward via Kitty Bot (fast)", callback_data="menu_forward")],
             [InlineKeyboardButton("🔙 Main Menu", callback_data="menu_main")],
         ])
         try:
@@ -2960,6 +3122,22 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         chat_id = q.message.chat.id
         task = asyncio.create_task(_run_dumpdb(chat_id, ctx.application.bot,
                                                q.from_user.id))
+        _DUMPDB_TASKS[q.from_user.id] = task
+        return
+    if data == "menu_forward":
+        if not is_admin(q.from_user.id):
+            await _safe_answer(q, "⛔ Admin only.", show_alert=True)
+            return
+        if _FORWARD_CLIENT is None:
+            await _safe_answer(q, "📨 Receiver bot not running.", show_alert=True)
+            return
+        if q.from_user.id in _DUMPDB_TASKS and not _DUMPDB_TASKS[q.from_user.id].done():
+            await _safe_answer(q, "⏳ A DB build is already running.", show_alert=True)
+            return
+        status_msg = await ctx.bot.send_message(
+            q.message.chat.id, "📨 Forwarding ULPs to receiver bot…")
+        task = asyncio.create_task(_run_forward_dump(
+            q.message.chat.id, ctx.application.bot, q.from_user.id, status_msg))
         _DUMPDB_TASKS[q.from_user.id] = task
         return
     if data == "menu_main":
@@ -4431,6 +4609,7 @@ def main():
     app.add_handler(CommandHandler("dumped",      cmd_dumped))
     app.add_handler(CommandHandler("combo",       cmd_combo))
     app.add_handler(CommandHandler("dumpdb",      cmd_dumpdb))
+    app.add_handler(CommandHandler("forwardump",  cmd_forwardump))
     app.add_handler(CommandHandler("apikeys",     cmd_apikeys))
     app.add_handler(CommandHandler("keys",        cmd_keys))
     app.add_handler(CommandHandler("ipports",     cmd_ipports))
@@ -4458,6 +4637,7 @@ def main():
         asyncio.create_task(warmup_client())   # warm up MTProto in background
         asyncio.create_task(payment_poller(application))   # auto-activate crypto payments
         asyncio.create_task(_startup_seed_db(application))
+        asyncio.create_task(_start_forward_receiver())     # kitty receiver bot
 
         # ── Detect orphaned parallel-download state files from a previous run ──
         try:
