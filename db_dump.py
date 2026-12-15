@@ -60,6 +60,8 @@ def connect(db_path: str = COMBO_DB) -> sqlite3.Connection:
         )
     """)
     con.execute("CREATE INDEX IF NOT EXISTS idx_combos_v ON combos(v)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_combos_src ON combos(src)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_combos_added ON combos(added)")
     con.execute("""
         CREATE TABLE IF NOT EXISTS ingested (
             unique_id   TEXT PRIMARY KEY,
@@ -516,10 +518,10 @@ _STATS_CACHE: dict = {}
 
 
 def stats(db_path: str = COMBO_DB, refresh: bool = False) -> dict:
-    """Fast stats. Heavy per-source breakdown is cached ~60s; counts are cheap."""
+    """Fast stats. Counts are cheap; per-source breakdown cached ~30s."""
     import time as _t
     cached = _STATS_CACHE.get(db_path)
-    if cached and not refresh and _t.time() - cached.get("ts", 0) < 60:
+    if cached and not refresh and _t.time() - cached.get("ts", 0) < 30:
         return cached["data"]
     con = connect(db_path)
     try:
@@ -529,7 +531,7 @@ def stats(db_path: str = COMBO_DB, refresh: bool = False) -> dict:
             "SELECT COUNT(*) FROM combos WHERE added >= ?",
             (time.time() - 86400,)).fetchone()[0]
         top = con.execute(
-            "SELECT src, COUNT(*) c FROM combos GROUP BY src ORDER BY c DESC LIMIT 1")
+            "SELECT src FROM combos GROUP BY src ORDER BY COUNT(*) DESC LIMIT 1")
         top_src = top.fetchone()
         by_src = dict(con.execute(
             "SELECT src, COUNT(*) FROM combos GROUP BY src ORDER BY 2 DESC LIMIT 12"))
