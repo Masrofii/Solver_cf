@@ -434,9 +434,25 @@ def stats(db_path: str = COMBO_DB) -> dict:
         total = con.execute("SELECT COUNT(*) FROM combos").fetchone()[0]
         srcs = dict(con.execute(
             "SELECT src, COUNT(*) FROM combos GROUP BY src ORDER BY 2 DESC LIMIT 12"))
+        ingested = con.execute("SELECT COUNT(*) FROM ingested").fetchone()[0]
+        combos_now = con.execute(
+            "SELECT COUNT(*) FROM combos WHERE added >= ?",
+            (time.time() - 86400,)).fetchone()[0]
+        top_src = con.execute(
+            "SELECT src, COUNT(*) c FROM combos GROUP BY src ORDER BY c DESC LIMIT 1")
+        top = top_src.fetchone()
+        by_src = dict(con.execute(
+            "SELECT src, COUNT(*) FROM combos GROUP BY src ORDER BY 2 DESC LIMIT 12"))
     finally:
         con.close()
-    return {"total": total, "sources": srcs}
+    return {
+        "total": total,
+        "sources": srcs,
+        "ingested": ingested,
+        "added_today": combos_now,
+        "top_source": top[0] if top else "",
+        "by_source": by_src,
+    }
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

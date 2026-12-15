@@ -800,6 +800,83 @@ def _start_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def _main_menu_keyboard() -> InlineKeyboardMarkup:
+    """Rich main menu with every feature behind buttons."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔎 Search DB (/combo)", callback_data="menu_combo")],
+        [InlineKeyboardButton("🔑 Extract Keys (/keys)", callback_data="menu_keys")],
+        [InlineKeyboardButton("📂 ULP Dumps (/dumps)", callback_data="menu_dumps")],
+        [InlineKeyboardButton("📊 DB & System Stats", callback_data="menu_stats")],
+        [InlineKeyboardButton("⚙️ Output Format (/combo_mode)", callback_data="menu_mode")],
+        [InlineKeyboardButton("💎 Plans 💳", callback_data="goto_plans"),
+         InlineKeyboardButton("❓ Help 📖", callback_data="goto_help")],
+        [InlineKeyboardButton("👑 Admin Panel", callback_data="adm:back")],
+    ])
+
+
+def _stats_text() -> str:
+    """Unified dashboard: bot stats + combo DB + system."""
+    import db_dump
+    try:
+        db = db_dump.stats()
+    except Exception:
+        db = {"total": 0, "ingested": 0, "added_today": 0, "top_source": "",
+              "by_source": {}}
+    s = key_stats()
+    try:
+        import psutil
+        cpu = psutil.cpu_percent(interval=None)
+        mem = psutil.virtual_memory().used / (1024**3)
+        memtot = psutil.virtual_memory().total / (1024**3)
+    except Exception:
+        cpu, mem, memtot = 0, 0, 0
+    try:
+        free = shutil.disk_usage(tempfile.gettempdir()).free / (1024**3)
+    except Exception:
+        free = 0
+    srcs = " · ".join(f"{k}: {v:,}" for k, v in list(db["by_source"].items())[:5])
+    return (
+        f"{e('chart')} <b>📊 Bot & DB Dashboard</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"{e('box')} <b>Combo DB</b>\n"
+        f"  🗄 Total unique combos: <b>{db['total']:,}</b>\n"
+        f"  🆕 Added (24h): <b>{db['added_today']:,}</b>\n"
+        f"  📁 Files ingested: <b>{db['ingested']:,}</b>\n"
+        + (f"  🏆 Top source: <code>{esc(db['top_source'][:50])}</code>\n" if db["top_source"] else "")
+        + (f"  📚 Sources: {srcs}\n" if srcs else "")
+        + f"\n{e('crown')} <b>Bot</b>\n"
+        f"  👥 Users: <b>{s['users']}</b> · Keys used: <b>{s['used']}/{s['total_keys']}</b>\n"
+        f"  💎 VIP: <b>{s['active_paid']}</b> · Lifetime: <b>{s['lifetime']}</b>\n"
+        f"  💰 Revenue: <b>${s['revenue_usd']:.2f}</b>\n"
+        f"\n{e('chip')} <b>System</b>\n"
+        f"  🖥 CPU: <b>{cpu:.0f}%</b> · RAM: <b>{mem:.1f}/{memtot:.1f} GB</b>\n"
+        f"  💾 Free disk: <b>{free:.1f} GB</b>\n"
+    )
+
+
+async def cmd_menu(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    """Open the main menu."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    await reply_html(update.message,
+        f"{e('bolt')} <b>⚡ ULP → Combo Bot — Main Menu</b>\n\n"
+        f"Pick an action below 👇",
+        reply_markup=_main_menu_keyboard())
+
+
+async def cmd_stats(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    """Dashboard: DB + bot + system stats."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    await reply_html(update.message, _stats_text())
+
+
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _reset(ctx)
     uid = update.effective_user.id
@@ -807,7 +884,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if gate:
         await reply_html(update.message, gate)
         return
-    kb = _start_keyboard()
+    kb = _main_menu_keyboard()
     if not is_authorised(uid):
         left = free_uses_left(uid)
         await reply_html(update.message,
@@ -863,8 +940,8 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "  • ALL\n"
         "\n"
         "📄 <b>Commands</b>\n"
-        "  /start — welcome + status\n"
-        "  /help — this message\n"
+        "  /start or /menu — main menu (buttons)\n"
+        "  /stats — DB & system dashboard\n"
         "  /combo — search the deduped ULP DB\n"
         "  /combo_mode — pick output format\n"
         "  /keys — menu: Discord, AI, wallets, payments…\n"
@@ -2749,6 +2826,88 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _run_key_extract(update, ctx, q, data[len("key:"):])
         return
 
+    # ── main menu buttons ──────────────────────────────────────────────────
+    if data == "menu_combo":
+        if not is_authorised(q.from_user.id):
+            await _safe_answer(q, "🔐 Subscriber feature.", show_alert=True)
+            return
+        await q.edit_message_text("🔎 <b>DB search</b> — type a keyword:",
+                                  parse_mode=ParseMode.HTML)
+        _set_state(ctx, S.WAIT_COMBO)
+        return
+    if data == "menu_keys":
+        if not is_authorised(q.from_user.id):
+            await _safe_answer(q, "🔐 Subscriber feature.", show_alert=True)
+            return
+        import db_dump
+        cats = db_dump.key_categories()
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton(label, callback_data=f"key:{name}")]
+             for name, label in cats.items()])
+        try:
+            await q.edit_message_text(
+                "🔑 <b>Extract from the combo DB</b>\n"
+                "Pick a category — I'll scan every stored line and pull "
+                "matching keys/tokens.",
+                parse_mode=ParseMode.HTML, reply_markup=kb)
+        except Exception:
+            pass
+        return
+    if data == "menu_dumps":
+        if not is_authorised(q.from_user.id):
+            await _safe_answer(q, "🔐 Subscriber feature.", show_alert=True)
+            return
+        from tg_downloader import list_saved_txt
+        docs = await list_saved_txt(8)
+        lines = [f"📂 <b>ULP files</b>\n"]
+        if not docs:
+            lines.append("No .txt files found.")
+        for i, d in enumerate(docs, 1):
+            lines.append(f"{i}. <code>{esc(d['name'][:60])}</code> — {d['size']/1_048_576:.1f} MB")
+        lines.append("\n<code>/dumped 3</code> — download & extract")
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📥 Dump ALL into DB", callback_data="menu_dumpdb")],
+            [InlineKeyboardButton("🔙 Main Menu", callback_data="menu_main")],
+        ])
+        try:
+            await q.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                                      reply_markup=kb)
+        except Exception:
+            pass
+        return
+    if data == "menu_stats":
+        try:
+            await q.edit_message_text(_stats_text(), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+    if data == "menu_mode":
+        await q.edit_message_text(
+            "⚙️ Pick output format:", reply_markup=_kb_combo_mode(_mode(ctx)))
+        return
+    if data == "menu_dumpdb":
+        if not is_admin(q.from_user.id):
+            await _safe_answer(q, "⛔ Admin only.", show_alert=True)
+            return
+        await q.edit_message_text("🔄 Starting DB dump…")
+        if q.from_user.id in _DUMPDB_TASKS and not _DUMPDB_TASKS[q.from_user.id].done():
+            await q.edit_message_text("⏳ A DB build is already running.")
+            return
+        chat_id = q.message.chat.id
+        task = asyncio.create_task(_run_dumpdb(chat_id, ctx.application.bot,
+                                               q.from_user.id))
+        _DUMPDB_TASKS[q.from_user.id] = task
+        return
+    if data == "menu_main":
+        try:
+            await q.edit_message_text(
+                f"{e('bolt')} <b>⚡ ULP → Combo Bot — Main Menu</b>\n\n"
+                f"Pick an action below 👇",
+                parse_mode=ParseMode.HTML, reply_markup=_main_menu_keyboard())
+        except Exception:
+            pass
+        return
+
     # ── archive password ───────────────────────────────────────────────────
     if data == "pass_none":
         ctx.user_data["archive_pass"] = None
@@ -4085,6 +4244,8 @@ def main():
     app = builder.build()
 
     app.add_handler(CommandHandler("start",       cmd_start))
+    app.add_handler(CommandHandler("menu",        cmd_menu))
+    app.add_handler(CommandHandler("stats",       cmd_stats))
     app.add_handler(CommandHandler("help",        cmd_help))
     app.add_handler(CommandHandler("genkey",      cmd_genkey))
     app.add_handler(CommandHandler("redeem",      cmd_redeem))
