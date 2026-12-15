@@ -1617,44 +1617,54 @@ async def cmd_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     status = await update.message.reply_text("⏳ Searching all chats for ULP .txt…")
-    task = asyncio.create_task(_run_dumpdb(update, ctx, status, uid))
+    chat_id = update.effective_chat.id
+    task = asyncio.create_task(_run_dumpdb(chat_id, ctx.application.bot, uid))
     _DUMPDB_TASKS[uid] = task
 
 
-async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status, uid: int = 0):
-    """Background: search chats, download within disk budget, insert into DB."""
+async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
+    """Background: search chats, download within disk budget, insert into DB.
+    Runs detached from any Update/Context so PTB persistence never sees it."""
     import db_dump
     from tg_downloader import search_ulp_txt, download_dump
 
+    status = None
+    try:
+        status = await bot.send_message(
+            chat_id, "⏳ Searching all chats for ULP .txt…")
+    except Exception:
+        pass
+
+    def edit(text: str, **kw):
+        async def _do():
+            nonlocal status
+            if status is None:
+                return
+            try:
+                await status.edit_text(text, **kw)
+            except Exception:
+                pass
+        return _do()
+
     async def progress(scanned: int, found: int):
-        try:
-            await status.edit_text(f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
-        except Exception:
-            pass
+        await edit(f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
 
     try:
         rows = await search_ulp_txt(max_dialogs=400, max_results=400, progress=progress)
     except Exception as exc:
-        try:
-            await status.edit_text(f"❌ Search failed: {esc(exc)}",
-                                   parse_mode=ParseMode.HTML)
-        except Exception:
-            pass
+        await edit(f"❌ Search failed: {esc(exc)}", parse_mode=ParseMode.HTML)
         if uid:
             _DUMPDB_TASKS.pop(uid, None)
         return
 
     if not rows:
-        try:
-            await status.edit_text("📂 No ULP .txt files found in your chats.",
-                                   parse_mode=ParseMode.HTML)
-        except Exception:
-            pass
+        await edit("📂 No ULP .txt files found in your chats.",
+                   parse_mode=ParseMode.HTML)
         if uid:
             _DUMPDB_TASKS.pop(uid, None)
         return
 
-    tmp = _make_tmp(ctx)
+    tmp = tempfile.mkdtemp(prefix="dbdump_")
     dl_dir = os.path.join(tmp, "dbdump")
     os.makedirs(dl_dir, exist_ok=True)
     try:
@@ -1668,13 +1678,10 @@ async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status, ui
     budget = min(budget, 40 * 1024 * 1024 * 1024)
     per_file = 6 * 1024 * 1024 * 1024   # single files up to 6 GB
 
-    try:
-        await status.edit_text(
-            f"⏳ Downloading ULP files into the DB…\n"
-            f"Budget: {budget / 1_048_576:.0f} MB · skipping bigger files.\n"
-            f"This runs in the background — you can keep using the bot.")
-    except Exception:
-        pass
+    await edit(
+        f"⏳ Downloading ULP files into the DB…\n"
+        f"Budget: {budget / 1_048_576:.0f} MB · skipping bigger files.\n"
+        f"This runs in the background — you can keep using the bot.")
 
     added = 0
     done = 0
@@ -1687,12 +1694,9 @@ async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status, ui
             continue
         done += 1
         if done % 10 == 0:
-            try:
-                await status.edit_text(
-                    f"⏳ {done}/{len(rows)} scanned · {added:,} new combos · "
-                    f"{used / 1_048_576:.0f} MB used…")
-            except Exception:
-                pass
+            await edit(
+                f"⏳ {done}/{len(rows)} scanned · {added:,} new combos · "
+                f"{used / 1_048_576:.0f} MB used…")
         name = os.path.basename(row["name"] or "dump.txt")
         dest = os.path.join(dl_dir, f"{done}_{name}")
         try:
@@ -1718,19 +1722,15 @@ async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status, ui
         shutil.rmtree(dl_dir, ignore_errors=True)
     except Exception:
         pass
-    try:
-        await status.edit_text(
-            f"✅ <b>DB updated</b>\n"
-            f"{done} files ingested · {added:,} new combos · "
-            f"{skipped_big} skipped (too big)\n"
-            f"Total unique in DB: <b>{total:,}</b>\n\n"
-            f"Search it with <code>/combo</code>.",
-            parse_mode=ParseMode.HTML)
-    except Exception:
-        pass
-    finally:
-        if uid:
-            _DUMPDB_TASKS.pop(uid, None)
+    await edit(
+        f"✅ <b>DB updated</b>\n"
+        f"{done} files ingested · {added:,} new combos · "
+        f"{skipped_big} skipped (too big)\n"
+        f"Total unique in DB: <b>{total:,}</b>\n\n"
+        f"Search it with <code>/combo</code>.",
+        parse_mode=ParseMode.HTML)
+    if uid:
+        _DUMPDB_TASKS.pop(uid, None)
 
 
 async def cmd_apikeys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
