@@ -51,6 +51,9 @@ def connect(db_path: str = COMBO_DB) -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA busy_timeout=60000")
+    con.execute("PRAGMA mmap_size=4294967296")
+    con.execute("PRAGMA cache_size=-524288")
+    con.execute("PRAGMA temp_store=MEMORY")
     con.execute("""
         CREATE TABLE IF NOT EXISTS combos (
             k      TEXT PRIMARY KEY,
@@ -571,38 +574,47 @@ def extract_ip_ports(lines, limit: int = 5000):
 # ── stats ─────────────────────────────────────────────────────────────────────
 
 _STATS_CACHE: dict = {}
+_SRC_CACHE: dict = {}
 
 
 def stats(db_path: str = COMBO_DB, refresh: bool = False) -> dict:
-    """Fast stats. Counts are cheap; per-source breakdown cached ~30s."""
+    """Instant dashboard stats: counts cached 2 min, per-source breakdown
+    (the expensive GROUP BY over ~30M rows) cached 15 min, one scan."""
     import time as _t
-    cached = _STATS_CACHE.get(db_path)
-    if cached and not refresh and _t.time() - cached.get("ts", 0) < 30:
-        return cached["data"]
+    now = _t.time()
     con = connect(db_path)
     try:
-        total = con.execute("SELECT COUNT(*) FROM combos").fetchone()[0]
-        ingested = con.execute("SELECT COUNT(*) FROM ingested").fetchone()[0]
-        combos_now = con.execute(
-            "SELECT COUNT(*) FROM combos WHERE added >= ?",
-            (time.time() - 86400,)).fetchone()[0]
-        top = con.execute(
-            "SELECT src FROM combos GROUP BY src ORDER BY COUNT(*) DESC LIMIT 1")
-        top_src = top.fetchone()
-        by_src = dict(con.execute(
-            "SELECT src, COUNT(*) FROM combos GROUP BY src ORDER BY 2 DESC LIMIT 12"))
+        c = _STATS_CACHE.get(db_path)
+        if c and not refresh and now - c["ts"] < 120:
+            counts = c["data"]
+        else:
+            counts = {
+                "total": con.execute("SELECT COUNT(*) FROM combos").fetchone()[0],
+                "ingested": con.execute(
+                    "SELECT COUNT(*) FROM ingested").fetchone()[0],
+                "added_today": con.execute(
+                    "SELECT COUNT(*) FROM combos WHERE added >= ?",
+                    (time.time() - 86400,)).fetchone()[0],
+            }
+            _STATS_CACHE[db_path] = {"ts": now, "data": counts}
+        s = _SRC_CACHE.get(db_path)
+        if s and not refresh and now - s["ts"] < 900:
+            by_src, top_source = s["data"]
+        else:
+            rows = con.execute(
+                "SELECT src, COUNT(*) FROM combos GROUP BY src "
+                "ORDER BY 2 DESC LIMIT 12").fetchall()
+            by_src = dict(rows)
+            top_source = rows[0][0] if rows else ""
+            _SRC_CACHE[db_path] = {"ts": now, "data": (by_src, top_source)}
     finally:
         con.close()
-    data = {
-        "total": total,
+    return {
+        **counts,
         "sources": by_src,
-        "ingested": ingested,
-        "added_today": combos_now,
-        "top_source": top_src[0] if top_src else "",
         "by_source": by_src,
+        "top_source": top_source,
     }
-    _STATS_CACHE[db_path] = {"ts": time.time(), "data": data}
-    return data
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

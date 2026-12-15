@@ -1953,6 +1953,16 @@ async def _start_forward_receiver():
             except Exception as exc:
                 logger.warning("forward receiver: %s", exc)
 
+        # clean orphaned downloads from previous (killed) receiver tasks
+        try:
+            import glob as _glob
+            for _p in _glob.glob(os.path.join(_data_base(), "fwd_*.txt")):
+                try:
+                    os.remove(_p)
+                except OSError:
+                    pass
+        except Exception:
+            pass
         await client.start()
         _FORWARD_CLIENT = client
         me = await client.get_me()
