@@ -537,7 +537,7 @@ async def fetch_and_ingest(client, msg, tag: str = "forward") -> int:
         return 0
     import tempfile as _tf
     base = "/data" if os.path.isdir("/data") else _tf.gettempdir()
-    fd, dest = tempfile.mkstemp(prefix="fwd_", suffix=".txt", dir=base)
+    fd, dest = _tf.mkstemp(prefix="fwd_", suffix=".txt", dir=base)
     os.close(fd)
     try:
         result = await client.download_media(msg, file_name=dest)
