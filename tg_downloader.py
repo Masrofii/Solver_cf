@@ -416,6 +416,7 @@ async def search_ulp_txt(max_dialogs: int = 400, per_chat: int = 30,
             except Exception:
                 pass
         hits = 0
+        _found_before = len(found)
         try:
             async for msg in cl.search_messages(
                     chat.id, query="ulp",
@@ -452,6 +453,13 @@ async def search_ulp_txt(max_dialogs: int = 400, per_chat: int = 30,
                     break
         except Exception as exc:
             logger.debug("search %s failed: %s", chat.id, exc)
+        try:
+            import db_dump as _db
+            _db.record_channel(chat.id, _chat_label(chat),
+                               getattr(chat, "username", "") or "",
+                               len(found) - _found_before)
+        except Exception:
+            pass
 
     rows = list(found.values())
     rows.sort(key=lambda r: r["date"].timestamp() if r.get("date") else 0,

@@ -1765,34 +1765,48 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
     async def progress(scanned: int, found: int):
         await edit(f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
 
+    rows: list[dict] = []
+    newly = 0
+    skipped_done = 0
+    scanned_via_known = 0
     try:
-        rows = await search_ulp_txt(max_dialogs=400, max_results=1000,
-                                    progress=progress)
+        known = db_dump.known_channels(limit=200)
+        productive = [c for c in known if c.get("last_yield", 0) > 0]
+        if productive:
+            # FAST PATH: scan only proven chats by stored id (no dialog sweep).
+            import drain_queue as _dq
+            for i, ch in enumerate(productive, 1):
+                if i % 10 == 0:
+                    await edit(f"🔎 Smart scan {i}/{len(productive)} known chats…")
+                await _dq.scan_channel(ch["chat_id"], db_dump)
+                scanned_via_known += 1
+            newly = len(db_dump.pending_queue(limit=20000))
+        else:
+            rows = await search_ulp_txt(max_dialogs=400, max_results=1000,
+                                        progress=progress)
+            if not rows:
+                await edit("📂 No ULP .txt files found in your chats.",
+                           parse_mode=ParseMode.HTML)
+                if uid:
+                    _DUMPDB_TASKS.pop(uid, None)
+                return
+            fresh = [r for r in rows
+                     if not db_dump.is_ingested(r.get("unique_id") or "")]
+            newly = db_dump.queue_files(fresh)
+            skipped_done = len(rows) - len(fresh)
     except Exception as exc:
         await edit(f"❌ Search failed: {esc(exc)}", parse_mode=ParseMode.HTML)
         if uid:
             _DUMPDB_TASKS.pop(uid, None)
         return
-
-    if not rows:
-        await edit("📂 No ULP .txt files found in your chats.",
-                   parse_mode=ParseMode.HTML)
-        if uid:
-            _DUMPDB_TASKS.pop(uid, None)
-        return
-
-    # Skip files already ingested; enqueue the fresh ones persistently.
-    fresh = [r for r in rows if not db_dump.is_ingested(r.get("unique_id") or "")]
-    newly = db_dump.queue_files(fresh)
-    skipped_done = len(rows) - len(fresh)
-    queue = db_dump.pending_queue()
+    queue = db_dump.pending_queue(limit=20000)
 
     if not queue:
         total = db_dump.count()
         qs = db_dump.queue_stats()
         await edit(
             f"✅ <b>Nothing new to ingest</b>\n"
-            f"{len(rows)} ULP files found · {qs.get('done', 0)} already in DB.\n"
+            f"{len(rows) or scanned_via_known} ULP files found · {qs.get('done', 0)} already in DB.\n"
             f"Total unique in DB: <b>{total:,}</b>",
             parse_mode=ParseMode.HTML)
         if uid:
@@ -1821,7 +1835,7 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
     done = 0
     used = 0
     failed = 0
-    workers = 4
+    workers = 6
 
     async def ingest_one(row):
         nonlocal added, done, used, failed
@@ -1910,7 +1924,7 @@ async def _start_forward_receiver():
     try:
         from pyrogram import Client, filters
         from tg_downloader import fetch_and_ingest
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(6)
 
         client = Client(
             "fwd_recv",
@@ -4598,7 +4612,7 @@ async def _startup_seed_db(application):
         logger.warning("DB seed failed: %s", exc)
 
 
-async def _drain_queue(bot, rows, workers: int = 4):
+async def _drain_queue(bot, rows, workers: int = 6):
     """Ingest queued ULP rows (persistent — survives restarts)."""
     import db_dump
     from tg_downloader import download_dump

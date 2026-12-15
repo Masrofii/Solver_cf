@@ -83,7 +83,55 @@ def connect(db_path: str = COMBO_DB) -> sqlite3.Connection:
             queued_at   REAL NOT NULL
         )
     """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS channels (
+            chat_id     TEXT PRIMARY KEY,
+            title       TEXT,
+            username    TEXT,
+            last_scan   REAL NOT NULL DEFAULT 0,
+            last_yield  INTEGER NOT NULL DEFAULT 0,
+            total_yield INTEGER NOT NULL DEFAULT 0
+        )
+    """)
     return con
+
+
+def record_channel(chat_id, title: str = "", username: str = "",
+                   found: int = 0, db_path: str = COMBO_DB) -> None:
+    """Remember a chat's ULP yield so future scans hit productive chats first
+    and skip dead ones (smart search)."""
+    if not chat_id:
+        return
+    con = connect(db_path)
+    try:
+        _retry(lambda: con.execute(
+            """INSERT INTO channels (chat_id, title, username, last_scan,
+               last_yield, total_yield) VALUES (?,?,?,?,?,?)
+               ON CONFLICT(chat_id) DO UPDATE SET
+               title=excluded.title, username=excluded.username,
+               last_scan=excluded.last_scan, last_yield=excluded.last_yield,
+               total_yield=channels.total_yield + excluded.last_yield""",
+            (str(chat_id), title or "", (username or "").lstrip("@"),
+             time.time(), int(found or 0), int(found or 0))))
+        _retry(con.commit)
+    finally:
+        con.close()
+
+
+def known_channels(db_path: str = COMBO_DB, limit: int = 200):
+    """Channels ordered by yield (best first) for fast re-scans."""
+    con = connect(db_path)
+    try:
+        rows = [dict(chat_id=c, title=t, username=u, last_scan=ls,
+                     last_yield=ly, total_yield=ty)
+                for c, t, u, ls, ly, ty in _retry(lambda: con.execute(
+                    "SELECT chat_id, title, username, last_scan, last_yield, "
+                    "total_yield FROM channels "
+                    "ORDER BY (last_yield > 0) DESC, total_yield DESC, "
+                    "last_scan DESC LIMIT ?", (limit,)).fetchall())]
+    finally:
+        con.close()
+    return rows
 
 
 def queue_files(rows, db_path: str = COMBO_DB):

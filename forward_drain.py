@@ -41,7 +41,7 @@ async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", action="append", default=[])
     ap.add_argument("--find", action="append", default=[])
-    ap.add_argument("--workers", type=int, default=4,
+    ap.add_argument("--workers", type=int, default=6,
                     help="concurrent bot downloads (keep small: media-DC auth race)")
     ap.add_argument("--batch", type=int, default=100)
     ap.add_argument("--snipe", action="store_true",

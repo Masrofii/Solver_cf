@@ -146,6 +146,10 @@ async def scan_channel(channel, db) -> int:
         log(f"history {channel} failed: {str(exc)[:120]}")
 
     all_rows = list(rows.values())
+    try:
+        db.record_channel(str(peer), str(peer), "", len(all_rows))
+    except Exception:
+        pass
     fresh = [r for r in all_rows if not db.is_ingested(r["unique_id"])]
     queued = db.queue_files(fresh) if fresh else 0
     log(f"scan {channel} (peer={peer}): {seen} msgs seen · {len(all_rows)} ULP txt · "
