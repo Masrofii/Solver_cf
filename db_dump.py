@@ -47,9 +47,10 @@ COMBO_DB = os.environ.get(
 
 def connect(db_path: str = COMBO_DB) -> sqlite3.Connection:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(db_path, timeout=30)
+    con = sqlite3.connect(db_path, timeout=60)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA busy_timeout=60000")
     con.execute("""
         CREATE TABLE IF NOT EXISTS combos (
             k      TEXT PRIMARY KEY,
@@ -225,11 +226,11 @@ def insert_files(files, db_path: str = COMBO_DB, tag: str = "", progress=None):
 
         def flush(b):
             nonlocal added
-            added += len(b)
             _retry(lambda: con.executemany(
                 """INSERT INTO combos (k, v, src, added) VALUES (?,?,?,?)
                    ON CONFLICT(k) DO UPDATE SET
                    n = combos.n + 1""", b))
+            added += len(b)
 
         for path in files:
             try:
@@ -241,6 +242,10 @@ def insert_files(files, db_path: str = COMBO_DB, tag: str = "", progress=None):
                         flush(batch)
                         batch = []
             except Exception as exc:
+                # Lock contention must NOT be swallowed: caller must not mark
+                # the file ingested/done when its combos were not stored.
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    raise
                 print(f"[db] {path} failed: {exc}", file=sys.stderr)
         if batch:
             flush(batch)
