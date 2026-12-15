@@ -1652,11 +1652,11 @@ async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status):
     except OSError:
         free = 0
     budget = max(0, free - DISK_RESERVE) if free else 0
-    # Keep total ingestion under a sane bound for a starter worker: ~1 GB.
+    # Cap total ingestion to the free disk (12c-48g box has plenty).
     if not budget:
-        budget = 512 * 1024 * 1024
-    budget = min(budget, 1024 * 1024 * 1024)
-    per_file = 256 * 1024 * 1024
+        budget = 40 * 1024 * 1024 * 1024
+    budget = min(budget, 40 * 1024 * 1024 * 1024)
+    per_file = 6 * 1024 * 1024 * 1024   # single files up to 6 GB
 
     try:
         await status.edit_text(
@@ -3875,7 +3875,7 @@ async def _startup_seed_db(application):
         tmp = tempfile.mkdtemp(prefix="dbseed_")
         added = 0
         for i, d in enumerate(docs):
-            if int(d.get("size") or 0) > 150 * 1024 * 1024:
+            if int(d.get("size") or 0) > 4 * 1024 * 1024 * 1024:
                 continue
             row = dict(d, chat_id="me", chat="me")
             dest = os.path.join(tmp, f"seed{i}.txt")
