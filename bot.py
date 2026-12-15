@@ -866,7 +866,8 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "  /help — this message\n"
         "  /combo — search the deduped ULP DB\n"
         "  /combo_mode — pick output format\n"
-        "  /apikeys — extract AI/API keys (sk-, ghp_, …)\n"
+        "  /keys — menu: Discord, AI, wallets, payments…\n"
+        "  /apikeys — all API/AI keys in one file\n"
         "  /ipports — extract IP:port (rdp/ssh/vnc/proxy)\n"
         "  /dumps — list ULP .txt found in your chats\n"
         "  /dumped 3 — download & extract that file\n"
@@ -1768,6 +1769,72 @@ async def cmd_apikeys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_keys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/keys — pick a category to extract (Discord, OpenAI, wallets, …)."""
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+    if not is_authorised(uid):
+        await send_plans(update.message)
+        return
+    import db_dump
+    cats = db_dump.key_categories()
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(label, callback_data=f"key:{name}")]
+         for name, label in cats.items()])
+    await update.message.reply_text(
+        "🔑 <b>Extract from the combo DB</b>\n"
+        "Pick a category — I'll scan every stored line and pull matching keys/tokens.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb)
+
+
+async def _run_key_extract(update, ctx, q, kind: str):
+    """Run one key-category extraction, send file, done message."""
+    import db_dump
+    label = db_dump.key_categories().get(kind, kind)
+    try:
+        await q.edit_message_text(f"🔑 Scanning DB for <b>{esc(label)}</b>…",
+                                  parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    try:
+        lines = await asyncio.to_thread(db_dump.search, "", None, 200_000, "combo")
+        vals  = await asyncio.to_thread(db_dump.extract_key_type, lines, kind, 5000)
+    except Exception as exc:
+        try:
+            await q.edit_message_text(f"❌ Scan failed: {esc(exc)}",
+                                      parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+    if not vals:
+        try:
+            await q.edit_message_text(
+                f"🔑 No <code>{esc(label)}</code> found in the DB.",
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+    out = "\n".join(vals)
+    if len(out) > 40000:
+        out = out[:40000] + "\n…(truncated)"
+    safe = re.sub(r"[^A-Za-z0-9]+", "_", kind).strip("_") or "keys"
+    try:
+        await q.edit_message_text(f"✅ {len(vals):,} <code>{esc(label)}</code>",
+                                  parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    await ctx.bot.send_document(
+        chat_id=q.message.chat.id,
+        document=io.BytesIO(out.encode()),
+        filename=f"{safe}.txt",
+        caption=f"🔑 {len(vals):,} {label} (deduped)",
+    )
+
+
 async def cmd_ipports(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Extract IP:port rows (rdp/3389, ssh/22, vnc/5900, proxies) from DB."""
     uid = update.effective_user.id
@@ -2626,6 +2693,14 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"✅ Output mode set to: *{mode_name}*",
             parse_mode=ParseMode.MARKDOWN,
         )
+        return
+
+    # ── /keys category extract ─────────────────────────────────────────────
+    if data.startswith("key:"):
+        if not is_authorised(q.from_user.id):
+            await _safe_answer(q, "🔐 Subscriber feature.", show_alert=True)
+            return
+        await _run_key_extract(update, ctx, q, data[len("key:"):])
         return
 
     # ── archive password ───────────────────────────────────────────────────
@@ -3986,6 +4061,7 @@ def main():
     app.add_handler(CommandHandler("combo",       cmd_combo))
     app.add_handler(CommandHandler("dumpdb",      cmd_dumpdb))
     app.add_handler(CommandHandler("apikeys",     cmd_apikeys))
+    app.add_handler(CommandHandler("keys",        cmd_keys))
     app.add_handler(CommandHandler("ipports",     cmd_ipports))
     app.add_handler(CommandHandler("cancel",      cmd_cancel))
     app.add_handler(CommandHandler("login",       cmd_login))

@@ -136,27 +136,102 @@ def search(keyword: str, db_path: str | None = COMBO_DB, limit: int = 5000,
 
 # ── pattern extractors ────────────────────────────────────────────────────────
 
+# Discord token formats:
+#   mfa.<base64>.<base64>  (MFA tokens)
+#   <64 hex or 24-26 base64-ish chars>.<16+ chars>.<24+ chars>  (bot/user tokens)
+_DISCORD_TOKEN = re.compile(
+    r"(?:mfa\.[A-Za-z0-9_\-]{40,}\.[A-Za-z0-9_\-]{15,}"
+    r"|[A-Za-z0-9_\-]{24}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{25,})")
+
+# Generic "token" after a label, e.g. token=..., token: ...
+_TOKEN_LABEL = re.compile(
+    r"(?i)(?:discord[_-]?token|auth[_-]?token|access[_-]?token|session[_-]?token|"
+    r"client[_-]?secret|refresh[_-]?token|bearer)\s*[=:]\s*[\"']?([A-Za-z0-9._\-]{20,})[\"']?")
+
 _KEYS = {
     "openai": re.compile(
-        r"\bsk-[A-Za-z0-9]{20,}\b", re.I),
+        r"\bsk-(?:proj|admin|live|test)?[-]?[A-Za-z0-9]{20,}\b", re.I),
+    "openai_org": re.compile(
+        r"\borg-[A-Za-z0-9]{20,}\b", re.I),
     "anthropic": re.compile(
         r"\bsk-ant-[A-Za-z0-9\-_]{20,}\b", re.I),
     "google_gemini": re.compile(
         r"\bAIza[0-9A-Za-z\-_]{20,}\b"),
+    "google_maps": re.compile(
+        r"\bAIzaSy[0-9A-Za-z\-_]{33}\b"),
     "openrouter": re.compile(
         r"\bsk-or-v1-[0-9A-Za-z\-_]{20,}\b", re.I),
+    "perplexity": re.compile(
+        r"\bpplx-[0-9A-Za-z\-_]{20,}\b", re.I),
+    "grok/xai": re.compile(
+        r"\bxai-[0-9A-Za-z\-_]{20,}\b", re.I),
+    "deepseek": re.compile(
+        r"\bsk-[0-9a-f]{32}\b", re.I),
+    "cohere": re.compile(
+        r"(?i)(?:cohere)(?:api[_-]?key)?[\s:=]*([A-Za-z0-9]{40})"),
+    "huggingface": re.compile(
+        r"\bhf_[A-Za-z0-9]{20,}\b"),
+    "replicate": re.compile(
+        r"\br8_[A-Za-z0-9]{20,}\b", re.I),
     "elevenlabs": re.compile(
         r"\b[0-9a-f]{32}\b", re.I),
     "github": re.compile(
         r"\bghp_[0-9A-Za-z]{30,}\b"),
+    "github_oauth": re.compile(
+        r"\bgho_[0-9A-Za-z]{30,}\b"),
+    "github_app": re.compile(
+        r"\bghu_[0-9A-Za-z]{30,}\b"),
+    "gitlab": re.compile(
+        r"\bglpat-[0-9A-Za-z\-_]{20,}\b"),
     "aws": re.compile(
         r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    "azure": re.compile(
+        r"(?i)azure[_-]?(?:key|token|secret)[\s:=]*([0-9a-f]{32})"),
+    "digitalocean": re.compile(
+        r"\bdop_v1_[0-9a-f]{64}\b"),
     "stripe": re.compile(
         r"\bsk_live_[0-9A-Za-z]{20,}\b", re.I),
+    "stripe_test": re.compile(
+        r"\bsk_test_[0-9A-Za-z]{20,}\b", re.I),
+    "paypal": re.compile(
+        r"(?i)paypal[\s:=]*([A-Z0-9]{16,})"),
+    "shopify": re.compile(
+        r"\bshp[at]_[0-9a-f]{32}\b"),
+    "square": re.compile(
+        r"\bsq0atp_[0-9A-Za-z\-_]{20,}\b", re.I),
+    "braintree": re.compile(
+        r"(?i)braintree[_-]?(?:token|key)[\s:=]*([0-9a-f]{32})"),
     "slack": re.compile(
         r"\bxox[baprs]-[0-9A-Za-z\-]{20,}\b", re.I),
+    "discord_token": _DISCORD_TOKEN,
+    "discord_webhook": re.compile(
+        r"https://discord(?:app)?\.com/api/webhooks/\d{15,20}/[A-Za-z0-9_\-]{60,}", re.I),
     "telegram_bot": re.compile(
         r"\b\d{6,10}:[A-Za-z0-9_-]{30,}\b"),
+    "twitter_api": re.compile(
+        r"(?i)(?:twitter|bearer)[_-]?token[\s:=]*([A-Za-z0-9\-_%]{20,})"),
+    "twilio": re.compile(
+        r"\bSK[0-9a-f]{32}\b", re.I),
+    "sendgrid": re.compile(
+        r"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\b"),
+    "mailgun": re.compile(
+        r"(?i)key-[0-9a-f]{32}"),
+    "smtp_password": re.compile(
+        r"(?i)(?:smtp|mail)[_-]?password[\s:=]*([^@\s]{8,})"),
+    "twitch": re.compile(
+        r"(?i)twitch[\s:=]*([A-Za-z0-9]{30})"),
+    "nft/polygon": re.compile(
+        r"\b0x[a-fA-F0-9]{64}\b"),
+    "eth_wallet": re.compile(
+        r"\b0x[a-fA-F0-9]{40}\b"),
+    "btc_wallet": re.compile(
+        r"\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b"),
+    "sol_wallet": re.compile(
+        r"\b[2-9A-HJ-NP-Za-km-z]{32,44}\b"),
+    "jwt": re.compile(
+        r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+    "discord_webhook_url": re.compile(
+        r"https://discord(?:app)?\.com/api/webhooks/\d{15,20}/[A-Za-z0-9_\-]{50,}", re.I),
     "generic_key": re.compile(
         r"(?i)(?:api[_-]?key|apikey|access[_-]?token|secret[_-]?key|"
         r"bearer[= ]|x[_-]?api[_-]?key)\s*[=:]\s*[\"']?([0-9A-Za-z\-_.]{16,})[\"']?"),
@@ -189,16 +264,74 @@ def extract_api_keys(lines, limit: int = 5000):
         line = raw.rstrip("\r\n")
         for kind, rx in _KEYS.items():
             for m in rx.finditer(line):
-                val = m.group(0).strip("'\"")
-                if len(val) >= 16:
-                    out[kind].add(val)
+                # Prefer an explicit capture group (the actual key/token value).
+                val = (m.group(1) if m.lastindex else m.group(0)).strip("'\"")
+                if not val:
+                    continue
+                if len(val) < 8:
+                    continue
+                out[kind].add(val)
     flat: list[str] = []
     for kind in _KEYS:
-        for val in sorted(out[kind]):
-            flat.append(val)
-        if out[kind]:
-            flat.append(f"# {kind}: {len(out[kind])}")
+        vals = sorted(out[kind])
+        if vals:
+            flat.append(f"# {kind}: {len(vals)}")
+            flat.extend(vals)
     return flat[:limit]
+
+
+def extract_key_type(lines, kind: str, limit: int = 5000):
+    """Extract only one key type (kind in _KEYS). Returns list of values."""
+    rx = _KEYS.get((kind or "").strip())
+    if rx is None:
+        return []
+    vals: set[str] = set()
+    for raw in lines:
+        for m in rx.finditer(raw):
+            val = (m.group(1) if m.lastindex else m.group(0)).strip("'\"")
+            if len(val) >= 8:
+                vals.add(val)
+    return sorted(vals)[:limit]
+
+
+def key_categories() -> dict[str, str]:
+    """Return {machine_name: friendly_label} for the /keys menu."""
+    return {
+        "openai": "OpenAI (sk-proj…)",
+        "anthropic": "Anthropic (sk-ant…)",
+        "google_gemini": "Google Gemini / GCP",
+        "openrouter": "OpenRouter (sk-or-v1…)",
+        "perplexity": "Perplexity (pplx…)",
+        "grok/xai": "xAI / Grok",
+        "deepseek": "DeepSeek",
+        "cohere": "Cohere",
+        "huggingface": "HuggingFace (hf_…)",
+        "replicate": "Replicate (r8_…)",
+        "elevenlabs": "ElevenLabs",
+        "github": "GitHub (ghp_…)",
+        "gitlab": "GitLab (glpat-)",
+        "aws": "AWS (AKIA…)",
+        "azure": "Azure",
+        "digitalocean": "DigitalOcean (dop_v1_)",
+        "stripe": "Stripe live (sk_live_)",
+        "paypal": "PayPal",
+        "shopify": "Shopify (shpat_)",
+        "square": "Square (sq0atp_)",
+        "slack": "Slack (xox…)",
+        "discord_token": "Discord Tokens",
+        "discord_webhook": "Discord Webhooks",
+        "telegram_bot": "Telegram Bot Tokens",
+        "twilio": "Twilio (SK…)",
+        "sendgrid": "SendGrid (SG.)",
+        "mailgun": "Mailgun (key-)",
+        "twitch": "Twitch",
+        "nft/polygon": "Polygon Keys (0x…64)",
+        "eth_wallet": "Ethereum Wallets (0x…40)",
+        "btc_wallet": "Bitcoin Wallets",
+        "sol_wallet": "Solana Wallets",
+        "jwt": "JWT Tokens",
+        "generic_key": "Generic API Keys",
+    }
 
 
 def extract_ip_ports(lines, limit: int = 5000):
