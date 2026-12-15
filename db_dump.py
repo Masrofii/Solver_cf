@@ -278,6 +278,9 @@ def insert_files(files, db_path: str = COMBO_DB, tag: str = "", progress=None):
                 """INSERT INTO combos (k, v, src, added) VALUES (?,?,?,?)
                    ON CONFLICT(k) DO UPDATE SET
                    n = combos.n + 1""", b))
+            # Commit per batch: short write locks let other writers (drainer,
+            # receiver bot, /combo reads) interleave instead of starving.
+            _retry(con.commit)
             added += len(b)
 
         for path in files:
