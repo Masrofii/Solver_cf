@@ -101,6 +101,10 @@ logging.basicConfig(format="%(asctime)s %(levelname)s — %(message)s",
 # httpx logs full request URLs, which contain the bot token — keep it quiet.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
+# Long-running background jobs keyed by user id (kept outside persisted
+# user_data — PicklePersistence cannot serialize asyncio.Task objects).
+_DUMPDB_TASKS: dict[int, asyncio.Task] = {}
+
 MAX_TG_FILE    = 20 * 1024 * 1024       # 20 MB Telegram Bot-API limit
 MAX_LINK_MB    = 500
 MAX_FILE_BYTES = 200 * 1024 ** 3        # 200 GB hard cap per file
@@ -1606,16 +1610,18 @@ async def cmd_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     import db_dump
-    if ctx.user_data.get("_dumpdb_task") and not ctx.user_data["_dumpdb_task"].done():
+    # Track the running task OUTSIDE persisted user_data — PicklePersistence
+    # cannot pickle asyncio.Task objects (would crash the bot loop).
+    if uid in _DUMPDB_TASKS and not _DUMPDB_TASKS[uid].done():
         await update.message.reply_text("⏳ A DB build is already running.")
         return
 
     status = await update.message.reply_text("⏳ Searching all chats for ULP .txt…")
-    task = asyncio.create_task(_run_dumpdb(update, ctx, status))
-    ctx.user_data["_dumpdb_task"] = task
+    task = asyncio.create_task(_run_dumpdb(update, ctx, status, uid))
+    _DUMPDB_TASKS[uid] = task
 
 
-async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status):
+async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status, uid: int = 0):
     """Background: search chats, download within disk budget, insert into DB."""
     import db_dump
     from tg_downloader import search_ulp_txt, download_dump
@@ -1634,6 +1640,8 @@ async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status):
                                    parse_mode=ParseMode.HTML)
         except Exception:
             pass
+        if uid:
+            _DUMPDB_TASKS.pop(uid, None)
         return
 
     if not rows:
@@ -1642,6 +1650,8 @@ async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status):
                                    parse_mode=ParseMode.HTML)
         except Exception:
             pass
+        if uid:
+            _DUMPDB_TASKS.pop(uid, None)
         return
 
     tmp = _make_tmp(ctx)
@@ -1718,6 +1728,9 @@ async def _run_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE, status):
             parse_mode=ParseMode.HTML)
     except Exception:
         pass
+    finally:
+        if uid:
+            _DUMPDB_TASKS.pop(uid, None)
 
 
 async def cmd_apikeys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
