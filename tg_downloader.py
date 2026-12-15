@@ -459,6 +459,41 @@ async def search_ulp_txt(max_dialogs: int = 400, per_chat: int = 30,
     return rows[:max_results]
 
 
+_PRIMED_PEERS: set[str] = set()
+
+
+async def _prime_peer(cl, chat_id) -> None:
+    """Make sure Pyrogram knows this peer (access hash cached).
+
+    Fresh in-memory clients start with an empty peer cache, so plain numeric
+    chat ids fail with PEER_ID_INVALID until the chat is resolved — prime it
+    via resolve/get_chat, falling back to one full dialog scan.
+    """
+    key = str(chat_id)
+    if key in _PRIMED_PEERS:
+        return
+    try:
+        await cl.resolve_peer(chat_id)
+        _PRIMED_PEERS.add(key)
+        return
+    except Exception:
+        pass
+    try:
+        await cl.get_chat(chat_id)
+        _PRIMED_PEERS.add(key)
+        return
+    except Exception:
+        pass
+    try:
+        async for d in cl.get_dialogs(limit=0):
+            try:
+                _PRIMED_PEERS.add(str(d.chat.id))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 async def download_dump(row: dict, dest_path: str,
                         max_bytes: int = 0) -> dict | None:
     """Download one row produced by search_ulp_txt / list_saved_txt."""
@@ -468,7 +503,17 @@ async def download_dump(row: dict, dest_path: str,
     size = int(row.get("size") or 0)
     if max_bytes and size > max_bytes:
         return {"too_large": True, "size": size, "name": row.get("name", "")}
-    msg = await cl.get_messages(row["chat_id"], row["message_id"])
+    await _prime_peer(cl, row.get("chat_id"))
+    try:
+        msg = await cl.get_messages(row["chat_id"], row["message_id"])
+    except Exception:
+        msg = None
+    if msg is None:
+        await _prime_peer(cl, row.get("chat_id"))
+        try:
+            msg = await cl.get_messages(row["chat_id"], row["message_id"])
+        except Exception:
+            return None
     if not msg or not getattr(msg, "document", None):
         return None
     result = await cl.download_media(msg, file_name=dest_path)

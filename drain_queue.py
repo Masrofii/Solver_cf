@@ -25,68 +25,156 @@ from tg_downloader import download_dump, _get_user_client  # noqa: E402
 import db_dump  # noqa: E402
 
 PER_FILE = 10 * 1024 * 1024 * 1024   # up to 10 GB per file
-SCAN_LIMIT = 3000                    # messages to scan per channel
+SCAN_LIMIT = 12000                   # messages to scan per channel (history)
 
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-async def scan_channel(channel: str, db) -> int:
+async def ensure_joined(cl, target: str):
+    """Join a chat by invite link / username, or find it in dialogs.
+    Returns a usable chat id (int) or the original target."""
+    t = (target or "").strip()
+    # invite link: https://t.me/+HASH
+    if "t.me/+" in t:
+        h = t.split("t.me/+", 1)[1].split("/")[0].split("?")[0]
+        try:
+            from pyrogram import raw
+            r = await cl.invoke(raw.functions.messages.ImportChatInvite(hash=h))
+            chats = getattr(r, "chats", []) or []
+            for c in chats:
+                log(f"joined invite -> chat {c.id} title={getattr(c, 'title', '')}")
+                return c.id
+        except Exception as exc:
+            s = str(exc)
+            if "USER_ALREADY_PARTICIPANT" in s or "already" in s.lower():
+                log("invite: already participant")
+            else:
+                log(f"invite join: {s[:140]}")
+    # username / @handle / numeric id via get_chat
+    try:
+        chat = await cl.get_chat(t)
+        log(f"resolved {t} -> {chat.id} title={getattr(chat, 'title', '') or getattr(chat, 'first_name', '')}")
+        return chat.id
+    except Exception:
+        pass
+    # numeric id or title fragment: scan dialogs (also primes the peer cache)
+    try:
+        async for d in cl.get_dialogs(limit=0):
+            c = d.chat
+            title = getattr(c, "title", None) or getattr(c, "first_name", "") or ""
+            uname = getattr(c, "username", "") or ""
+            if str(c.id) == t or t.lower() in title.lower() or t.lower() == uname.lower():
+                log(f"dialog match: {c.id} title={title} @{uname}")
+                return c.id
+    except Exception as exc:
+        log(f"dialog scan: {str(exc)[:120]}")
+    return t
+
+
+async def find_channels(cl, needle: str):
+    """Find chats in dialogs whose title contains `needle`."""
+    out = []
+    try:
+        async for d in cl.get_dialogs(limit=0):
+            c = d.chat
+            title = getattr(c, "title", None) or getattr(c, "first_name", "") or ""
+            if needle.lower() in title.lower():
+                log(f"find: {c.id} title={title} @{getattr(c, 'username', '') or ''}")
+                out.append(c)
+    except Exception as exc:
+        log(f"find {needle}: {str(exc)[:120]}")
+    return out
+
+
+async def scan_channel(channel, db) -> int:
     """Scan one channel/chat for .txt ULP files and enqueue them all.
     Metadata dedupe: Telegram file_unique_id decides duplicates."""
     cl = await _get_user_client()
     if not cl:
         log("no user client — cannot scan")
         return 0
-    # Resolve the peer first (numeric -100… ids need Telegram to know them)
+    peer = await ensure_joined(cl, str(channel))
+    # Resolve peer object when possible (primes access hash for downloads)
     try:
-        peer = await cl.resolve_peer(channel)
-    except Exception as exc:
-        log(f"scan {channel} resolve failed: {str(exc)[:120]}")
-        # fall back to history without resolving (may still work for joins)
-        peer = channel
-    rows = []
+        peer_obj = await cl.resolve_peer(peer)
+    except Exception:
+        peer_obj = peer
+    rows: dict[str, dict] = {}
     seen = 0
+
+    def consider(msg):
+        doc = getattr(msg, "document", None)
+        if not doc:
+            return
+        name = doc.file_name or ""
+        low = name.lower()
+        caption = (msg.caption or "").lower()
+        if not low.endswith(".txt"):
+            return
+        if "ulp" not in low and "ulp" not in caption and "combo" not in low:
+            return
+        uid = doc.file_unique_id or f"{low}|{doc.file_size}"
+        if uid in rows:
+            return
+        rows[uid] = {
+            "unique_id": uid,
+            "name": name,
+            "size": int(doc.file_size or 0),
+            "chat_id": str(peer),
+            "message_id": msg.id,
+            "chat": str(peer),
+        }
+
+    # 1) server-side document search across the whole chat (fast, complete)
     try:
-        async for msg in cl.get_chat_history(peer, limit=SCAN_LIMIT):
-            seen += 1
-            doc = getattr(msg, "document", None)
-            if not doc:
-                continue
-            name = doc.file_name or ""
-            low = name.lower()
-            caption = (msg.caption or "").lower()
-            if not low.endswith(".txt"):
-                continue
-            if "ulp" not in low and "ulp" not in caption and "combo" not in low:
-                continue
-            uid = doc.file_unique_id or f"{low}|{doc.file_size}"
-            rows.append({
-                "unique_id": uid,
-                "name": name,
-                "size": int(doc.file_size or 0),
-                "chat_id": channel,
-                "message_id": msg.id,
-                "chat": str(channel),
-            })
+        from pyrogram import enums
+        for q in ("ulp", "combo"):
+            async for msg in cl.search_messages(
+                    peer_obj, query=q,
+                    filter=enums.MessagesFilter.DOCUMENT, limit=2000):
+                seen += 1
+                consider(msg)
     except Exception as exc:
-        log(f"scan {channel} failed: {str(exc)[:120]}")
-    fresh = [r for r in rows if not db.is_ingested(r["unique_id"])]
+        log(f"search {channel}: {str(exc)[:120]}")
+
+    # 2) newest-history sweep as a safety net
+    try:
+        async for msg in cl.get_chat_history(peer_obj, limit=SCAN_LIMIT):
+            seen += 1
+            consider(msg)
+    except Exception as exc:
+        log(f"history {channel} failed: {str(exc)[:120]}")
+
+    all_rows = list(rows.values())
+    fresh = [r for r in all_rows if not db.is_ingested(r["unique_id"])]
     queued = db.queue_files(fresh) if fresh else 0
-    log(f"scan {channel}: {seen} msgs · {len(rows)} ULP txt · "
-        f"{len(rows)-len(fresh)} already ingested · {queued} newly queued")
+    log(f"scan {channel} (peer={peer}): {seen} msgs seen · {len(all_rows)} ULP txt · "
+        f"{len(all_rows)-len(fresh)} already ingested · {queued} newly queued")
     return queued
 
 
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", action="append", default=[],
-                    help="channel/chat id to harvest (repeatable)")
-    ap.add_argument("--workers", type=int, default=10)
+                    help="channel/chat id, @username or t.me/+invite to harvest (repeatable)")
+    ap.add_argument("--join", action="append", default=[],
+                    help="invite link/username to join before scanning (repeatable)")
+    ap.add_argument("--find", action="append", default=[],
+                    help="substring of channel title to find in dialogs and harvest (repeatable)")
+    ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
 
-    # ── 1) scan requested channels first ──────────────────────────────────
+    # ── 1) join + find + scan requested channels first ────────────────────
+    cl = await _get_user_client()
+    for inv in args.join:
+        if cl:
+            await ensure_joined(cl, inv)
+    for needle in args.find:
+        if cl:
+            for chat in await find_channels(cl, needle):
+                await scan_channel(chat.id, db_dump)
     for ch in args.channel:
         await scan_channel(ch, db_dump)
 
@@ -97,7 +185,8 @@ async def main() -> None:
         log("nothing to do")
         return
 
-    tmp = Path(tempfile.mkdtemp(prefix="drain_"))
+    base = "/data" if Path("/data").is_dir() else None
+    tmp = Path(tempfile.mkdtemp(prefix="drain_", dir=base))
     dl_dir = tmp / "dl"
     dl_dir.mkdir(exist_ok=True)
 

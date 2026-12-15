@@ -207,7 +207,7 @@ def _sys_stats() -> str:
         import psutil, shutil
         cpu  = psutil.cpu_percent(interval=0.1)
         ram  = psutil.virtual_memory().percent
-        free = shutil.disk_usage("/tmp").free / (1024 ** 3)
+        free = shutil.disk_usage(_data_base()).free / (1024 ** 3)
         return f"CPU: {cpu:.1f}% │ RAM: {ram:.1f}% │ Free: {free:.2f} GiB"
     except Exception:
         return ""
@@ -216,7 +216,7 @@ def _sys_stats() -> str:
 def _disk_free() -> str:
     """Return free disk space on /tmp as a human-readable string."""
     try:
-        free = shutil.disk_usage("/tmp").free
+        free = shutil.disk_usage(_data_base()).free
         gb = free / (1024 ** 3)
         if gb >= 1:
             return f"{gb:.1f} GB"
@@ -241,7 +241,7 @@ def _check_disk_space(needed_bytes: int) -> str | None:
             f"Maximum supported file size is `{MAX_FILE_BYTES // 1024**3} GB`."
         )
     try:
-        free = shutil.disk_usage("/tmp").free
+        free = shutil.disk_usage(_data_base()).free
         required = needed_bytes + DISK_RESERVE
         if free < required:
             free_gb  = free / 1024 ** 3
@@ -425,10 +425,20 @@ def _reset(ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.update(keep)
     _set_state(ctx, S.IDLE)
 
+def _data_base() -> str:
+    """Scratch/download dir: the 1000 GB persistent disk on Render (/data),
+    falling back to the system temp dir locally."""
+    return "/data" if os.path.isdir("/data") else tempfile.gettempdir()
+
+
+def _mkdtemp(prefix: str = "combo_") -> str:
+    return tempfile.mkdtemp(prefix=prefix, dir=_data_base())
+
+
 def _make_tmp(ctx: ContextTypes.DEFAULT_TYPE) -> str:
     tmp = ctx.user_data.get("tmp_dir")
     if not tmp or not os.path.isdir(tmp):
-        tmp = tempfile.mkdtemp(prefix="combo_")
+        tmp = _mkdtemp(prefix="combo_")
         ctx.user_data["tmp_dir"] = tmp
     return tmp
 
@@ -833,7 +843,7 @@ def _stats_text() -> str:
     except Exception:
         cpu, mem, memtot = 0, 0, 0
     try:
-        free = shutil.disk_usage(tempfile.gettempdir()).free / (1024**3)
+        free = shutil.disk_usage(_data_base()).free / (1024**3)
     except Exception:
         free = 0
     srcs = " · ".join(f"{k}: {v:,}" for k, v in list(db["by_source"].items())[:5])
@@ -1595,7 +1605,7 @@ async def cmd_dumped(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     dest = os.path.join(tmp, "saved_dump.txt")
     try:
-        free = shutil.disk_usage(tempfile.gettempdir()).free
+        free = shutil.disk_usage(_data_base()).free
     except OSError:
         free = 0
     budget = max(0, free - DISK_RESERVE) if free else 0
@@ -1781,11 +1791,11 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
             _DUMPDB_TASKS.pop(uid, None)
         return
 
-    tmp = tempfile.mkdtemp(prefix="dbdump_")
+    tmp = _mkdtemp(prefix="dbdump_")
     dl_dir = os.path.join(tmp, "dbdump")
     os.makedirs(dl_dir, exist_ok=True)
     try:
-        free = shutil.disk_usage(tempfile.gettempdir()).free
+        free = shutil.disk_usage(_data_base()).free
     except OSError:
         free = 0
     budget = max(0, free - DISK_RESERVE) if free else 0
@@ -4224,7 +4234,7 @@ async def _startup_seed_db(application):
         from tg_downloader import list_saved_txt, download_dump
         logger.info("DB empty — seeding from Saved Messages…")
         docs = await list_saved_txt(8)
-        tmp = tempfile.mkdtemp(prefix="dbseed_")
+        tmp = _mkdtemp(prefix="dbseed_")
         added = 0
         for i, d in enumerate(docs):
             if int(d.get("size") or 0) > 4 * 1024 * 1024 * 1024:
@@ -4260,11 +4270,11 @@ async def _drain_queue(bot, rows, workers: int = 4):
     """Ingest queued ULP rows (persistent — survives restarts)."""
     import db_dump
     from tg_downloader import download_dump
-    tmp = tempfile.mkdtemp(prefix="dbqueue_")
+    tmp = _mkdtemp(prefix="dbqueue_")
     dl_dir = os.path.join(tmp, "dl")
     os.makedirs(dl_dir, exist_ok=True)
     try:
-        free = shutil.disk_usage(tempfile.gettempdir()).free
+        free = shutil.disk_usage(_data_base()).free
     except OSError:
         free = 0
     budget = max(0, free - DISK_RESERVE) if free else 0

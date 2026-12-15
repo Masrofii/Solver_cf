@@ -11,3 +11,6 @@ ulp_dump/
 /tmp/
 *.pkl
 .env
+combo_db.sqlite
+combo_db.sqlite-wal
+combo_db.sqlite-shm
