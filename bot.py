@@ -110,6 +110,7 @@ _DUMPDB_TASKS: dict[int, asyncio.Task] = {}
 # The user session forwards channel files to it; it downloads + dedupes.
 _FORWARD_CLIENT = None
 _FORWARD_STATS = {"received": 0, "added": 0, "last_at": 0.0}
+_FORWARD_ACTIVE_FLAG = False  # pause bulk drainer while a snipe/forward runs
 
 MAX_TG_FILE    = 20 * 1024 * 1024       # 20 MB Telegram Bot-API limit
 MAX_LINK_MB    = 500
@@ -1925,11 +1926,15 @@ async def _start_forward_receiver():
             try:
                 if msg.from_user and msg.from_user.id not in ADMIN_IDS:
                     return
+                doc = msg.document
+                _FORWARD_STATS["received"] += 1
+                _FORWARD_STATS["last_at"] = time.time()
+                logger.info("forward receiver: got %s (%s bytes)",
+                            getattr(doc, "file_name", "?"), getattr(doc, "file_size", 0))
                 async with sem:
                     n = await fetch_and_ingest(c, msg, tag="forward:kitty")
-                _FORWARD_STATS["received"] += 1
                 _FORWARD_STATS["added"] += n
-                _FORWARD_STATS["last_at"] = time.time()
+                logger.info("forward receiver: ingested +%s combos", n)
             except Exception as exc:
                 logger.warning("forward receiver: %s", exc)
 
@@ -2059,6 +2064,8 @@ async def _run_snipe(chat_id: int, bot, uid: int = 0, status=None,
                      src_chat: int = -1004363569216, src_msg: int = 5563):
     """Snipe ONE file: forward it once to the receiver bot, which downloads
     it fast and dedupes into the DB. Single gentle action — no bulk flood."""
+    global _FORWARD_ACTIVE_FLAG
+    _FORWARD_ACTIVE_FLAG = True
     import db_dump
     from tg_downloader import _get_user_client
 
@@ -2087,15 +2094,49 @@ async def _run_snipe(chat_id: int, bot, uid: int = 0, status=None,
             pass
         await edit(f"🎯 Sniping msg <code>{src_msg}</code> → @{esc(bot_username)}…",
                    parse_mode=ParseMode.HTML)
+        logger.info("snipe: forwarding msg %s -> @%s", src_msg, bot_username)
         await ucl.forward_messages(bot_username, int(src_chat), [int(src_msg)])
-        await edit("📨 Forwarded. Kittty bot downloading…")
-        deadline = time.time() + 300
+        await edit("📨 Forwarded! Kitty bot downloading…")
+        logger.info("snipe: forwarded, waiting for receiver")
+        deadline = time.time() + 45
+        ticks = 0
         while time.time() < deadline:
             if _FORWARD_STATS["received"] > base_received:
                 break
+            ticks += 1
+            if ticks % 4 == 0:
+                await edit(f"📨 Forwarded… kitty receiving ({ticks * 3}s)")
             await asyncio.sleep(3)
         got = _FORWARD_STATS["received"] - base_received
         added = _FORWARD_STATS["added"] - base_added
+        if not got:
+            # Fallback: download the SAME single file directly (one file only).
+            await edit("⚠️ Bot slow — downloading that one file directly…")
+            logger.info("snipe: receiver silent, direct fallback")
+            from tg_downloader import download_dump
+            row = {"chat_id": int(src_chat), "message_id": int(src_msg),
+                   "name": "snipe.txt", "size": 0}
+            dest = os.path.join(_data_base(), f"snipe_{src_msg}.txt")
+            info = await download_dump(row, dest)
+            if info and info.get("path"):
+                r = await asyncio.to_thread(
+                    db_dump.insert_files, [info["path"]], tag=f"snipe:{src_msg}")
+                added = int(r.get("added", 0))
+                got = 1
+                try:
+                    m = await ucl.get_messages(int(src_chat), int(src_msg))
+                    doc = getattr(m, "document", None)
+                    if doc and getattr(doc, "file_unique_id", ""):
+                        db_dump.mark_ingested(doc.file_unique_id,
+                                              doc.file_name or "",
+                                              int(doc.file_size or 0))
+                        db_dump.mark_queue_done(doc.file_unique_id)
+                except Exception:
+                    pass
+                try:
+                    os.remove(info["path"])
+                except OSError:
+                    pass
         total = db_dump.count()
         if got:
             await edit(
@@ -2109,6 +2150,7 @@ async def _run_snipe(chat_id: int, bot, uid: int = 0, status=None,
     except Exception as exc:
         await edit(f"❌ Snipe failed: {esc(exc)}", parse_mode=ParseMode.HTML)
     finally:
+        _FORWARD_ACTIVE_FLAG = False
         if uid:
             _DUMPDB_TASKS.pop(uid, None)
 
@@ -4607,6 +4649,8 @@ async def _drain_queue(bot, rows, workers: int = 4):
 
     async def worker():
         while True:
+            while _FORWARD_ACTIVE_FLAG:
+                await asyncio.sleep(2)
             try:
                 row = await q.get()
             except Exception:

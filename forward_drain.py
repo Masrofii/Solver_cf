@@ -44,6 +44,10 @@ async def main() -> None:
     ap.add_argument("--workers", type=int, default=4,
                     help="concurrent bot downloads (keep small: media-DC auth race)")
     ap.add_argument("--batch", type=int, default=100)
+    ap.add_argument("--snipe", action="store_true",
+                    help="forward ONE message to the bot, then exit (worker ingests)")
+    ap.add_argument("--snipe-chat", default="-1004363569216")
+    ap.add_argument("--snipe-msg", type=int, default=5563)
     args = ap.parse_args()
 
     token = os.environ.get("FORWARD_BOT_TOKEN", "").strip()
@@ -67,6 +71,19 @@ async def main() -> None:
         return
     me = await ucl.get_me()
     owner_uid = me.id
+
+    if args.snipe:
+        try:
+            await ucl.send_message(BOT_USERNAME, "/start")
+        except Exception:
+            pass
+        await ucl.forward_messages(
+            BOT_USERNAME, int(args.snipe_chat), [int(args.snipe_msg)])
+        log(f"SNIPE forwarded msg {args.snipe_msg} -> @{BOT_USERNAME}; "
+            "waiting 150s for worker receiver…")
+        await asyncio.sleep(150)
+        log("SNIPE job done")
+        return
 
     for needle in args.find:
         for chat in await dq.find_channels(ucl, needle):
