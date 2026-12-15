@@ -819,9 +819,11 @@ def _stats_text() -> str:
     import db_dump
     try:
         db = db_dump.stats()
+        qs = db_dump.queue_stats()
     except Exception:
         db = {"total": 0, "ingested": 0, "added_today": 0, "top_source": "",
               "by_source": {}}
+        qs = {"queued": 0, "done": 0}
     s = key_stats()
     try:
         import psutil
@@ -842,6 +844,8 @@ def _stats_text() -> str:
         f"  🗄 Total unique combos: <b>{db['total']:,}</b>\n"
         f"  🆕 Added (24h): <b>{db['added_today']:,}</b>\n"
         f"  📁 Files ingested: <b>{db['ingested']:,}</b>\n"
+        f"  ⏳ Dump queue: <b>{qs.get('queued', 0):,} pending</b> · "
+        f"{qs.get('done', 0):,} done\n"
         + (f"  🏆 Top source: <code>{esc(db['top_source'][:50])}</code>\n" if db["top_source"] else "")
         + (f"  📚 Sources: {srcs}\n" if srcs else "")
         + f"\n{e('crown')} <b>Bot</b>\n"
@@ -1702,8 +1706,9 @@ async def cmd_dumpdb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
-    """Background: search chats, download NEW ULP files only, stream into DB.
-    Runs detached from any Update/Context so PTB persistence never sees it."""
+    """Persistent, resumable dump: enqueue found files into dump_queue, then
+    ingest every queued row (state != done). Survives restarts — the queue and
+    'ingested' table live on the persistent disk."""
     import db_dump
     from tg_downloader import search_ulp_txt, download_dump
 
@@ -1725,6 +1730,7 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
                 pass
         return _do()
 
+    # ── 1) scan chats and enqueue everything not yet ingested ──────────────
     async def progress(scanned: int, found: int):
         await edit(f"🔎 Scanned {scanned} chats — {found} ULP file(s) found…")
 
@@ -1744,14 +1750,18 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
             _DUMPDB_TASKS.pop(uid, None)
         return
 
-    # Skip files we already pulled — never re-download, never re-store.
+    # Skip files already ingested; enqueue the fresh ones persistently.
     fresh = [r for r in rows if not db_dump.is_ingested(r.get("unique_id") or "")]
+    newly = db_dump.queue_files(fresh)
     skipped_done = len(rows) - len(fresh)
-    if not fresh:
+    queue = db_dump.pending_queue()
+
+    if not queue:
         total = db_dump.count()
+        qs = db_dump.queue_stats()
         await edit(
             f"✅ <b>Nothing new to ingest</b>\n"
-            f"{len(rows)} ULP files found · {skipped_done} already in DB.\n"
+            f"{len(rows)} ULP files found · {qs.get('done', 0)} already in DB.\n"
             f"Total unique in DB: <b>{total:,}</b>",
             parse_mode=ParseMode.HTML)
         if uid:
@@ -1772,15 +1782,15 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
     per_file = 6 * 1024 * 1024 * 1024   # single files up to 6 GB
 
     await edit(
-        f"⏳ Downloading {len(fresh)} NEW ULP file(s) into the DB…\n"
-        f"(skipping {skipped_done} already ingested)\n"
-        f"Budget: {budget / 1_048_576:.0f} MB · running in background.")
+        f"⏳ Ingesting <b>{len(queue)}</b> ULP file(s)\n"
+        f"({newly} newly queued · {skipped_done} already in DB)\n"
+        f"Queue is persistent — resumes after any restart.")
 
     added = 0
     done = 0
     used = 0
     failed = 0
-    workers = 4   # concurrent downloads — much faster
+    workers = 4
 
     async def ingest_one(row):
         nonlocal added, done, used, failed
@@ -1805,35 +1815,36 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
             os.remove(info["path"])
         except OSError:
             pass
-        # Never re-download this file again.
-        db_dump.mark_ingested(row.get("unique_id") or "",
-                              row.get("name") or "", size)
+        # Persist progress: mark ingested + queue done BEFORE moving on.
+        db_dump.mark_ingested(row["unique_id"] or "", row.get("name") or "", size)
+        db_dump.mark_queue_done(row["unique_id"] or "")
         done += 1
         used += size
 
-    async def worker(queue):
+    async def worker(queue_obj):
         while True:
             try:
-                row = await queue.get()
+                row = await queue_obj.get()
             except Exception:
                 return
             try:
                 await ingest_one(row)
             finally:
-                queue.task_done()
+                queue_obj.task_done()
 
-    queue = asyncio.Queue()
-    for row in fresh:
-        queue.put_nowait(row)
-    tasks = [asyncio.create_task(worker(queue)) for _ in range(workers)]
+    workq = asyncio.Queue()
+    for row in queue:
+        workq.put_nowait(row)
+    tasks = [asyncio.create_task(worker(workq)) for _ in range(workers)]
     t0 = time.time()
-    while not queue.empty():
+    while not workq.empty():
         if done and done % 10 == 0:
+            qs = db_dump.queue_stats()
             await edit(
-                f"⏳ {done}/{len(fresh)} done · {added:,} new combos · "
-                f"{used / 1_048_576:.0f} MB · {time.time()-t0:.0f}s")
+                f"⏳ {done}/{len(queue)} done · {added:,} new combos · "
+                f"{used / 1_048_576:.0f} MB · {qs.get('queued', 0)} left · "
+                f"{time.time()-t0:.0f}s")
         await asyncio.sleep(3)
-    # wait for workers to finish in-flight items
     for t in tasks:
         try:
             await asyncio.wait_for(t, timeout=600)
@@ -1842,15 +1853,16 @@ async def _run_dumpdb(chat_id: int, bot, uid: int = 0):
     await asyncio.gather(*tasks, return_exceptions=True)
 
     total = db_dump.count()
+    qs = db_dump.queue_stats()
     try:
         shutil.rmtree(dl_dir, ignore_errors=True)
     except Exception:
         pass
     await edit(
         f"✅ <b>DB updated</b>\n"
-        f"{done} files ingested · {added:,} new combos · "
-        f"{failed} failed · {skipped_done} skipped (already in DB)\n"
-        f"Total unique in DB: <b>{total:,}</b>\n\n"
+        f"{done} files ingested this run · {added:,} new combos · "
+        f"{failed} failed\n"
+        f"Queue remaining: {qs.get('queued', 0)} · Total in DB: <b>{total:,}</b>\n\n"
         f"Search it with <code>/combo</code>.",
         parse_mode=ParseMode.HTML)
     if uid:
@@ -4156,10 +4168,16 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 async def _startup_seed_db(application):
-    """Seed the combo DB on boot if it's empty: pull the newest ALL.txt plus a
-    few small dumps from Saved Messages so /combo always has data."""
+    """On boot: resume any pending dump-queue items, and seed from Saved
+    Messages only if the DB is still empty."""
     import db_dump
     try:
+        # Resume persistent dump queue if there's unfinished work.
+        pending = db_dump.pending_queue(limit=5000)
+        if pending:
+            logger.info("Resuming dump queue: %s files pending", len(pending))
+            asyncio.create_task(_drain_queue(application.bot, pending))
+            return
         if db_dump.count() > 0:
             return
         from tg_downloader import list_saved_txt, download_dump
@@ -4195,6 +4213,99 @@ async def _startup_seed_db(application):
                     db_dump.count())
     except Exception as exc:
         logger.warning("DB seed failed: %s", exc)
+
+
+async def _drain_queue(bot, rows, workers: int = 4):
+    """Ingest queued ULP rows (persistent — survives restarts)."""
+    import db_dump
+    from tg_downloader import download_dump
+    tmp = tempfile.mkdtemp(prefix="dbqueue_")
+    dl_dir = os.path.join(tmp, "dl")
+    os.makedirs(dl_dir, exist_ok=True)
+    try:
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+    except OSError:
+        free = 0
+    budget = max(0, free - DISK_RESERVE) if free else 0
+    if not budget:
+        budget = 40 * 1024 * 1024 * 1024
+    budget = min(budget, 40 * 1024 * 1024 * 1024)
+    per_file = 6 * 1024 * 1024 * 1024
+
+    added = done = used = failed = 0
+    q = asyncio.Queue()
+    for row in rows:
+        q.put_nowait(row)
+
+    async def ingest_one(row):
+        nonlocal added, done, used, failed
+        size = int(row.get("size") or 0)
+        if size > per_file or used + size > budget:
+            return
+        name = os.path.basename(row.get("name") or "dump.txt")
+        dest = os.path.join(dl_dir, f"{row.get('message_id', 0)}_{name}")
+        try:
+            info = await download_dump(row, dest, max_bytes=per_file)
+        except Exception:
+            return
+        if not info or info.get("too_large"):
+            return
+        try:
+            r = db_dump.insert_files([info["path"]], tag=row.get("name", ""))
+            added += r["added"]
+        except Exception:
+            failed += 1
+            return
+        try:
+            os.remove(info["path"])
+        except OSError:
+            pass
+        db_dump.mark_ingested(row.get("unique_id") or "",
+                              row.get("name") or "", size)
+        db_dump.mark_queue_done(row.get("unique_id") or "")
+        done += 1
+        used += size
+
+    async def worker():
+        while True:
+            try:
+                row = await q.get()
+            except Exception:
+                return
+            try:
+                await ingest_one(row)
+            finally:
+                q.task_done()
+
+    tasks = [asyncio.create_task(worker()) for _ in range(workers)]
+    try:
+        await q.join()
+    except Exception:
+        pass
+    for t in tasks:
+        try:
+            await asyncio.wait_for(t, timeout=600)
+        except Exception:
+            t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+    except Exception:
+        pass
+    qs = db_dump.queue_stats()
+    total = db_dump.count()
+    logger.info("Queue drained: %s done · %s new combos · %s left · db=%s",
+                done, added, qs.get("queued", 0), total)
+    if bot and done:
+        try:
+            await bot.send_message(
+                8319534224,
+                f"✅ <b>Dump queue drained</b> (auto-resume)\n"
+                f"{done} files · {added:,} new combos · "
+                f"{qs.get('queued', 0)} left\nTotal: <b>{total:,}</b>",
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
 
 
 def main():

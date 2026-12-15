@@ -68,7 +68,91 @@ def connect(db_path: str = COMBO_DB) -> sqlite3.Connection:
             ingested_at REAL NOT NULL
         )
     """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS dump_queue (
+            unique_id   TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,
+            size        INTEGER NOT NULL,
+            chat_id     TEXT,
+            message_id  INTEGER,
+            chat_label  TEXT,
+            state       TEXT NOT NULL DEFAULT 'queued',
+            queued_at   REAL NOT NULL
+        )
+    """)
     return con
+
+
+def queue_files(rows, db_path: str = COMBO_DB):
+    """Insert found ULP files into the persistent dump queue.
+    Returns number newly queued (skips already queued/done)."""
+    con = connect(db_path)
+    added = 0
+    batch = []
+    for r in rows:
+        uid = r.get("unique_id") or ""
+        if not uid:
+            continue
+        batch.append((uid, r.get("name") or "", int(r.get("size") or 0),
+                      str(r.get("chat_id") or ""), int(r.get("message_id") or 0),
+                      r.get("chat") or "", time.time()))
+        if len(batch) >= 500:
+            cur = con.executemany(
+                "INSERT OR IGNORE INTO dump_queue "
+                "(unique_id, name, size, chat_id, message_id, chat_label, queued_at) "
+                "VALUES (?,?,?,?,?,?,?)", batch)
+            added += cur.rowcount
+            batch = []
+    if batch:
+        cur = con.executemany(
+            "INSERT OR IGNORE INTO dump_queue "
+            "(unique_id, name, size, chat_id, message_id, chat_label, queued_at) "
+            "VALUES (?,?,?,?,?,?,?)", batch)
+        added += cur.rowcount
+    con.commit()
+    con.close()
+    return added
+
+
+def pending_queue(db_path: str = COMBO_DB, limit: int = 5000):
+    """Return rows still needing ingestion (state != done)."""
+    con = connect(db_path)
+    try:
+        rows = [dict(
+            unique_id=u, name=n, size=s, chat_id=c, message_id=m,
+            chat=l, state=st)
+            for u, n, s, c, m, l, st in _retry(lambda: con.execute(
+                "SELECT unique_id, name, size, chat_id, message_id, chat_label, state "
+                "FROM dump_queue WHERE state != 'done' ORDER BY queued_at "
+                "LIMIT ?", (limit,)).fetchall())]
+    finally:
+        con.close()
+    return rows
+
+
+def mark_queue_done(unique_id: str, db_path: str = COMBO_DB) -> None:
+    if not unique_id:
+        return
+    con = connect(db_path)
+    try:
+        _retry(lambda: con.execute(
+            "UPDATE dump_queue SET state='done' WHERE unique_id=?", (unique_id,)))
+        _retry(con.commit)
+    finally:
+        con.close()
+
+
+def queue_stats(db_path: str = COMBO_DB) -> dict:
+    con = connect(db_path)
+    try:
+        q = con.execute(
+            "SELECT state, COUNT(*) FROM dump_queue GROUP BY state").fetchall()
+    finally:
+        con.close()
+    out = {"queued": 0, "done": 0}
+    for st, n in q:
+        out[st] = n
+    return out
 
 
 def _retry(fn, attempts: int = 5):
