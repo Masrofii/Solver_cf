@@ -28,7 +28,7 @@ except RuntimeError:
 
 import db_dump  # noqa: E402
 import drain_queue as dq  # noqa: E402
-from tg_downloader import _get_user_client, fetch_and_ingest  # noqa: E402
+from tg_downloader import _get_user_client, _prime_peer, fetch_and_ingest  # noqa: E402
 
 BOT_USERNAME = os.environ.get("FORWARD_BOT_USERNAME", "Hmc_kitty_bot")
 
@@ -77,6 +77,7 @@ async def main() -> None:
             await ucl.send_message(BOT_USERNAME, "/start")
         except Exception:
             pass
+        await _prime_peer(ucl, int(args.snipe_chat))
         await ucl.forward_messages(
             BOT_USERNAME, int(args.snipe_chat), [int(args.snipe_msg)])
         log(f"SNIPE forwarded msg {args.snipe_msg} -> @{BOT_USERNAME}; "

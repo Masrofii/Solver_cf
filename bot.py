@@ -2095,6 +2095,8 @@ async def _run_snipe(chat_id: int, bot, uid: int = 0, status=None,
         await edit(f"🎯 Sniping msg <code>{src_msg}</code> → @{esc(bot_username)}…",
                    parse_mode=ParseMode.HTML)
         logger.info("snipe: forwarding msg %s -> @%s", src_msg, bot_username)
+        from tg_downloader import _prime_peer
+        await _prime_peer(ucl, int(src_chat))
         await ucl.forward_messages(bot_username, int(src_chat), [int(src_msg)])
         await edit("📨 Forwarded! Kitty bot downloading…")
         logger.info("snipe: forwarded, waiting for receiver")
