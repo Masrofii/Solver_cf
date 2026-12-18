@@ -11,6 +11,7 @@ Runs inside a Render Docker web service:
 from __future__ import annotations
 
 import copy
+import hashlib
 import hmac
 import json
 import os
@@ -220,6 +221,7 @@ def write_sshd_config(users: dict) -> str:
         "StrictModes yes",
         "UsePAM no",
         "UseDNS no",
+        "LogLevel VERBOSE",
         allow_line,
         "AllowTcpForwarding no",
         "AllowStreamLocalForwarding no",
@@ -482,6 +484,107 @@ class GatewayRuntime:
             self.log(f"admin repair test requested for {component} pid={prob.pid}")
             prob.kill()
             return True, f"killed {component} pid={prob.pid}; auto-repair will restart it"
+
+    def diagnostics(self) -> dict:
+        """Protected debug snapshot: permissions, key fingerprints, sshd logs (no secrets)."""
+        import base64
+        with self.lock:
+            users_cfg = dict(self.users)
+        users = []
+        for name, entry in users_cfg.items():
+            info: dict = {"name": name, "configured_quota_mb": entry.get("quota_mb")}
+            try:
+                pw = pwd.getpwnam(name)
+                info.update({"uid": pw.pw_uid, "gid": pw.pw_gid, "home": pw.pw_dir,
+                             "shell": pw.pw_shell, "gecos": pw.pw_gecos})
+            except KeyError:
+                info["passwd_entry"] = "MISSING"
+            home = C.user_home(name)
+            auth = os.path.join(home, ".ssh", "authorized_keys")
+            key_info: dict = {"path": auth}
+            try:
+                st = os.stat(auth)
+                key_info.update({"exists": True, "mode": oct(st.st_mode & 0o777),
+                                 "uid": st.st_uid, "gid": st.st_gid, "size": st.st_size})
+                fingerprints = []
+                with open(auth, "r", encoding="utf-8", errors="replace") as f:
+                    lines = [ln.strip() for ln in f if ln.strip()]
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    try:
+                        blob = base64.b64decode(parts[1], validate=True)
+                        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+                        fingerprints.append("SHA256:" + digest)
+                    except Exception:
+                        fingerprints.append("INVALID_BLOB")
+                key_info.update({"lines": len(lines), "fingerprints": fingerprints})
+            except OSError as exc:
+                key_info.update({"exists": False, "error": str(exc)})
+            info["authorized_keys"] = key_info
+            try:
+                st = os.stat(home)
+                info["home_stat"] = {"mode": oct(st.st_mode & 0o777), "uid": st.st_uid, "gid": st.st_gid}
+            except OSError as exc:
+                info["home_stat"] = {"error": str(exc)}
+            try:
+                res = subprocess.run(["passwd", "-S", name], capture_output=True, text=True, timeout=10)
+                info["passwd_status"] = (res.stdout or res.stderr).strip()
+            except Exception as exc:
+                info["passwd_status"] = f"error: {exc}"
+            try:
+                res = subprocess.run(["namei", "-l", auth], capture_output=True, text=True, timeout=10)
+                info["namei"] = (res.stdout or res.stderr).strip().splitlines()
+            except Exception as exc:
+                info["namei"] = [f"error: {exc}"]
+            users.append(info)
+
+        def tail(path: str, n: int = 140) -> list[str]:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    return [ln.rstrip("\n") for ln in f.readlines()[-n:]]
+            except OSError:
+                return []
+
+        sshd_test = ""
+        sshd_effective = ""
+        try:
+            res = subprocess.run([SSHD_BIN, "-t", "-f", self.ssh_config_path],
+                                 capture_output=True, text=True, timeout=10)
+            sshd_test = (res.stdout + res.stderr).strip() or f"rc={res.returncode}"
+        except Exception as exc:
+            sshd_test = f"error: {exc}"
+        try:
+            res = subprocess.run([SSHD_BIN, "-T", "-f", self.ssh_config_path],
+                                 capture_output=True, text=True, timeout=10)
+            wanted = ("port ", "listenaddress ", "hostkey ", "authorizedkeysfile ",
+                      "allowusers ", "denyusers ", "permitrootlogin ", "passwordauthentication ",
+                      "pubkeyauthentication ", "usepam ", "strictmodes ", "loglevel ",
+                      "subsystem ", "allowtcpforwarding ", "permittunnel ")
+            sshd_effective = "\n".join(
+                ln for ln in res.stdout.splitlines() if ln.lower().startswith(wanted)
+            )
+        except Exception as exc:
+            sshd_effective = f"error: {exc}"
+        config_text = ""
+        try:
+            with open(self.ssh_config_path, "r", encoding="utf-8") as f:
+                config_text = f.read()
+        except OSError as exc:
+            config_text = f"error: {exc}"
+        return {
+            "users": users,
+            "sshd_test": sshd_test,
+            "sshd_effective": sshd_effective,
+            "sshd_config": config_text,
+            "logs": {
+                "sshd": tail(os.path.join(C.log_dir(), "sshd.log")),
+                "cloudflared": tail(os.path.join(C.log_dir(), "cloudflared.log"), 40),
+                "gateway": tail(os.path.join(C.log_dir(), "gateway.log"), 80),
+            },
+            "host_key_fingerprint": self.host_fingerprint,
+        }
 
     # ------------------------------------------------------------------ quota monitor
     def quota_scan_once(self) -> None:
@@ -767,6 +870,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if path == "/motd":
                 text = gwweb.render_motd(runtime.build_status(), color=False, user=None)
                 self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+                return
+            if path == "/admin/diagnostics":
+                expected = os.environ.get("GATEWAY_ADMIN_TOKEN", "")
+                if not expected:
+                    self._json(404, {"error": "not found"})
+                    return
+                got = self.headers.get("X-Admin-Token", "")
+                if not hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8")):
+                    self._json(403, {"error": "forbidden"})
+                    return
+                self._json(200, runtime.diagnostics())
                 return
             if path == "/favicon.ico":
                 self._send(204, b"", "image/x-icon")
