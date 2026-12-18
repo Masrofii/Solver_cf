@@ -387,8 +387,14 @@ class GatewayRuntime:
             if name == "sshd":
                 os.makedirs("/run/sshd", exist_ok=True)
                 cmd = [SSHD_BIN, "-D", "-e", "-f", self.ssh_config_path]
+                env = os.environ.copy()
+                shim = "/usr/local/lib/libnoaudit.so"
+                if os.path.isfile(shim):
+                    existing = env.get("LD_PRELOAD", "").strip()
+                    env["LD_PRELOAD"] = (existing + ":" + shim) if existing else shim
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=handle,
-                                        stderr=subprocess.STDOUT, start_new_session=True)
+                                        stderr=subprocess.STDOUT, env=env,
+                                        start_new_session=True)
             elif name == "cloudflared":
                 token = os.environ.get("TUNNEL_TOKEN", "").strip()
                 if not token:

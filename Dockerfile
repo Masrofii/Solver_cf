@@ -2,6 +2,13 @@
 # Runs on a Render Docker web service with a persistent disk mounted at /data.
 FROM cloudflare/cloudflared:latest AS cloudflared
 
+# Tiny LD_PRELOAD shim so sshd works without CAP_AUDIT_WRITE (Render drops it).
+FROM debian:bookworm-slim AS audit-shim
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY noaudit.c /tmp/noaudit.c
+RUN gcc -shared -fPIC -O2 -Wall -o /libnoaudit.so /tmp/noaudit.c
+
 FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -26,9 +33,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+COPY --from=audit-shim /libnoaudit.so /usr/local/lib/libnoaudit.so
 
 RUN mkdir -p /data /run/sshd /usr/local/bin \
-    && chmod 755 /usr/local/bin/cloudflared
+    && chmod 755 /usr/local/bin/cloudflared /usr/local/lib/libnoaudit.so
 
 COPY gwcommon.py gwweb.py gateway.py gwshell.py /usr/local/bin/
 COPY gw-shell /usr/local/bin/gw-shell
