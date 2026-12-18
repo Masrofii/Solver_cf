@@ -176,6 +176,39 @@ def main() -> int:
           nk == 1 and seen_args and seen_args[0][-2:] == ["1000", "4242"],
           f"n={nk} args={seen_args}")
 
+    # cleanup_session_active: genuine privsep chain accepted, user decoy rejected
+    clean_cmd = b"python3\x00/usr/local/bin/gwshell.py\x00--cleanup-session\x00"
+
+    def _mkproc(root: str, pid: int, name: str, ruid: int, euid: int, ppid: int, cmdline: bytes = b"") -> None:
+        pdir = os.path.join(root, str(pid))
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "status"), "w", encoding="utf-8") as fh:
+            fh.write(f"Name:\t{name}\nPPid:\t{ppid}\nUid:\t{ruid}\t{euid}\t{euid}\t{euid}\n")
+        if cmdline:
+            with open(os.path.join(pdir, "cmdline"), "wb") as fh:
+                fh.write(cmdline)
+
+    fproc_ok = os.path.join(TMP, "proc-ok")
+    _mkproc(fproc_ok, 300, "sshd", 0, 0, 1, b"sshd: /usr/sbin/sshd -D\x00")
+    _mkproc(fproc_ok, 400, "sshd", 1000, 1000, 300, b"sshd: admin@pts/0\x00")
+    _mkproc(fproc_ok, 500, "python3", 1000, 1000, 400, clean_cmd)
+    check("cleanup_session_active accepts privsep chain",
+          C.cleanup_session_active(1000, fproc_ok) is True)
+
+    fproc_decoy = os.path.join(TMP, "proc-decoy")
+    _mkproc(fproc_decoy, 300, "sshd", 0, 0, 1, b"sshd: /usr/sbin/sshd -D\x00")
+    _mkproc(fproc_decoy, 400, "sshd", 1000, 1000, 300, b"sshd: admin@pts/0\x00")
+    _mkproc(fproc_decoy, 401, "bash", 1000, 1000, 400, b"bash\x00")
+    _mkproc(fproc_decoy, 510, "python3", 1000, 1000, 401, clean_cmd)
+    check("cleanup_session_active rejects shell-spawned decoy",
+          C.cleanup_session_active(1000, fproc_decoy) is False)
+
+    fproc_other = os.path.join(TMP, "proc-other")
+    _mkproc(fproc_other, 300, "sshd", 0, 0, 1, b"sshd: /usr/sbin/sshd -D\x00")
+    _mkproc(fproc_other, 400, "sshd", 1000, 1000, 300, b"sshd: admin@pts/0\x00")
+    _mkproc(fproc_other, 500, "python3", 1000, 1000, 400, clean_cmd)
+    check("cleanup_session_active scoped to uid", C.cleanup_session_active(2000, fproc_other) is False)
+
     # cleanup session detection on non-Linux is False
     if not os.path.isdir("/proc"):
         check("cleanup_session_active false without /proc", C.cleanup_session_active(12345) is False)

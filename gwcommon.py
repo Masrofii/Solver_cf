@@ -320,14 +320,41 @@ def directory_usage(path: str) -> int:
     return total
 
 
-def cleanup_session_active(uid: int) -> bool:
-    """True if a root-parented sshd session runs our restricted cleanup shell for uid.
+def proc_status_fields(proc: str, pid: int) -> dict:
+    """Read Name/Uid/PPid from /proc/<pid>/status (readable for any uid)."""
+    info: dict = {}
+    try:
+        with open(os.path.join(proc, str(pid), "status"), "r", encoding="utf-8",
+                  errors="replace") as fh:
+            for line in fh:
+                try:
+                    if line.startswith("Name:"):
+                        info["comm"] = line.split(":", 1)[1].strip()
+                    elif line.startswith("Uid:"):
+                        parts = line.split()
+                        info["ruid"] = int(parts[1])
+                        info["euid"] = int(parts[2]) if len(parts) > 2 else int(parts[1])
+                    elif line.startswith("PPid:"):
+                        info["ppid"] = int(line.split()[1])
+                except (IndexError, ValueError):
+                    continue
+    except OSError:
+        return {}
+    return info
 
-    Requires the process to be a child of sshd (parent comm 'sshd', uid 0) and
-    its argv to contain gwshell.py --cleanup-session, which a normal shell user
-    cannot spoof.
+
+def cleanup_session_active(uid: int, proc: str = "/proc") -> bool:
+    """True if a root-anchored sshd session runs our restricted cleanup shell for uid.
+
+    OpenSSH privsep hierarchy on Debian:
+        root sshd [priv] (uid 0) -> session sshd (user@pts/N, uid=user) -> login shell
+    The cleanup shell is the login process itself (gwshell.py --cleanup-session,
+    execed in place), so its parent is the session sshd and its grandparent is
+    the root priv sshd.  We also allow a direct root sshd parent for non-privsep
+    layouts.  A normal user-spawned decoy has a shell (not sshd) as parent or
+    lacks the root sshd ancestor, so it cannot suppress quota kills.
     """
-    proc = "/proc"
+    proc = proc or "/proc"
     if not os.path.isdir(proc):
         return False
     try:
@@ -339,32 +366,30 @@ def cleanup_session_active(uid: int) -> bool:
             continue
         pid = int(entry)
         try:
-            st = os.stat(os.path.join(proc, entry))
-            if st.st_uid != uid:
-                continue
-            with open(os.path.join(proc, entry, "cmdline"), "rb") as f:
-                cmdline = f.read()
-            if b"gwshell.py" not in cmdline or b"--cleanup-session" not in cmdline:
-                continue
-            status = open(os.path.join(proc, entry, "status"), "r", encoding="utf-8",
-                          errors="replace").read()
-            ppid = None
-            for line in status.splitlines():
-                if line.startswith("PPid:"):
-                    ppid = int(line.split()[1])
-                    break
-            if not ppid or ppid <= 1:
-                continue
-            pst = os.stat(os.path.join(proc, str(ppid)))
-            if pst.st_uid != 0:
-                continue
-            with open(os.path.join(proc, str(ppid), "comm"), "r", encoding="utf-8",
-                      errors="replace") as f:
-                comm = f.read().strip()
-            if comm == "sshd":
-                return True
-        except (OSError, ValueError):
+            with open(os.path.join(proc, entry, "cmdline"), "rb") as fh:
+                cmdline = fh.read()
+        except OSError:
             continue
+        if b"gwshell.py" not in cmdline or b"--cleanup-session" not in cmdline:
+            continue
+        me = proc_status_fields(proc, pid)
+        if me.get("ruid") != uid and me.get("euid") != uid:
+            continue
+        ppid = me.get("ppid")
+        if not ppid or ppid <= 1:
+            continue
+        parent = proc_status_fields(proc, ppid)
+        if parent.get("comm") != "sshd":
+            continue
+        if parent.get("ruid") == 0 or parent.get("euid") == 0:
+            return True
+        if parent.get("ruid") == uid or parent.get("euid") == uid:
+            gppid = parent.get("ppid")
+            if not gppid or gppid <= 1:
+                continue
+            gp = proc_status_fields(proc, gppid)
+            if gp.get("comm") == "sshd" and (gp.get("ruid") == 0 or gp.get("euid") == 0):
+                return True
     return False
 
 
