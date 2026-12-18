@@ -117,6 +117,65 @@ def main() -> int:
     bad_health["users"][0]["over_quota"] = True
     check("html degraded renders", "DEGRADED" in gwweb.render_html(bad_health))
     check("motd degraded renders", "DEGRADED" in gwweb.render_motd(bad_health))
+
+    # process scanning: fake /proc tree skips other uids and ppid-0 host processes
+    fake_proc = os.path.join(TMP, "proc")
+    def _mkpid(pid: int, uid: int, ppid: int) -> None:
+        pdir = os.path.join(fake_proc, str(pid))
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "status"), "w", encoding="utf-8") as fh:
+            fh.write(f"Name:\ttest\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    _mkpid(100, 1000, 50)
+    _mkpid(101, 1000, 0)   # host-injected (e.g. /portdetectorv2)
+    _mkpid(102, 0, 50)
+    _mkpid(103, 1000, 1)
+    os.makedirs(os.path.join(fake_proc, "self"), exist_ok=True)
+    found = sorted(C.user_process_pids(1000, fake_proc))
+    check("user_process_pids filters uid and ppid 0", found == [100, 103], str(found))
+    check("user_process_pids missing proc dir", C.user_process_pids(1000, os.path.join(TMP, "none")) == [])
+
+    # kill_user_processes: EPERM falls back to uid-drop helper (no CAP_KILL case)
+    orig_scan = C.user_process_pids
+    orig_kill = os.kill
+    orig_run = C.subprocess.run
+    had_setuid = hasattr(os, "setuid")
+    orig_setuid = getattr(os, "setuid", None)
+    had_sigkill = hasattr(C.signal, "SIGKILL")
+    seen_args: list = []
+
+    class _FakeRes:
+        stdout = "1\n"
+
+    def _fake_run(args, **kw):
+        seen_args.append(list(args))
+        return _FakeRes()
+
+    def _deny_kill(pid, sig):
+        raise PermissionError("no CAP_KILL")
+
+    C.user_process_pids = lambda uid, proc="/proc": [4242]
+    os.kill = _deny_kill
+    C.subprocess.run = _fake_run
+    if not had_setuid:
+        os.setuid = lambda uid: None  # type: ignore[attr-defined]
+    if not had_sigkill:
+        C.signal.SIGKILL = 9  # type: ignore[attr-defined]
+    try:
+        nk = C.kill_user_processes(1000)
+    finally:
+        C.user_process_pids = orig_scan
+        os.kill = orig_kill
+        C.subprocess.run = orig_run
+        if not had_setuid:
+            delattr(os, "setuid")
+        else:
+            os.setuid = orig_setuid  # type: ignore[attr-defined]
+        if not had_sigkill:
+            delattr(C.signal, "SIGKILL")
+    check("kill_user_processes falls back to helper on EPERM",
+          nk == 1 and seen_args and seen_args[0][-2:] == ["1000", "4242"],
+          f"n={nk} args={seen_args}")
+
     # cleanup session detection on non-Linux is False
     if not os.path.isdir("/proc"):
         check("cleanup_session_active false without /proc", C.cleanup_session_active(12345) is False)

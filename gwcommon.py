@@ -10,6 +10,8 @@ import re
 import shutil
 import signal
 import socket
+import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -366,16 +368,20 @@ def cleanup_session_active(uid: int) -> bool:
     return False
 
 
-def kill_user_processes(uid: int) -> int:
-    """SIGKILL all processes whose real uid is uid; returns number signalled."""
-    killed = 0
-    proc = "/proc"
+def user_process_pids(uid: int, proc: str = "/proc") -> list[int]:
+    """Return pids whose real uid is uid, skipping host-injected ppid-0 processes.
+
+    Render injects helper processes (e.g. /portdetectorv2) into the container
+    namespace with ppid 0; they must not be touched by quota enforcement.
+    User processes, even daemonized ones, are children of tini (ppid 1).
+    """
+    pids: list[int] = []
     if not os.path.isdir(proc):
-        return 0
+        return pids
     try:
         entries = os.listdir(proc)
     except OSError:
-        return 0
+        return pids
     mypid = os.getpid()
     for entry in entries:
         if not entry.isdigit():
@@ -384,17 +390,78 @@ def kill_user_processes(uid: int) -> int:
         if pid == mypid:
             continue
         try:
-            status = open(os.path.join(proc, entry, "status"), "r", encoding="utf-8",
-                          errors="replace").read()
-            for line in status.splitlines():
-                if line.startswith("Uid:"):
-                    real_uid = int(line.split()[1])
-                    if real_uid == uid:
-                        os.kill(pid, signal.SIGKILL)
-                        killed += 1
-                    break
-        except (OSError, ValueError, ProcessLookupError, PermissionError):
+            with open(os.path.join(proc, entry, "status"), "r", encoding="utf-8",
+                      errors="replace") as fh:
+                status = fh.read()
+        except OSError:
             continue
+        real_uid = None
+        ppid = None
+        for line in status.splitlines():
+            if line.startswith("Uid:"):
+                try:
+                    real_uid = int(line.split()[1])
+                except (IndexError, ValueError):
+                    real_uid = -1
+            elif line.startswith("PPid:"):
+                try:
+                    ppid = int(line.split()[1])
+                except (IndexError, ValueError):
+                    ppid = None
+        if real_uid == uid and ppid != 0:
+            pids.append(pid)
+    return pids
+
+
+# Runs as root, drops to the target uid (container root lacks CAP_KILL but has
+# CAP_SETUID/CAP_SETGID), and SIGKILLs the given pids as that uid.
+_SIGNAL_AS_USER = r"""
+import os, signal, sys
+uid = int(sys.argv[1])
+try:
+    os.setgid(uid)
+except Exception:
+    pass
+os.setuid(uid)
+killed = 0
+for arg in sys.argv[2:]:
+    try:
+        os.kill(int(arg), signal.SIGKILL)
+        killed += 1
+    except (OSError, ValueError):
+        pass
+print(killed)
+"""
+
+
+def kill_user_processes(uid: int) -> int:
+    """SIGKILL all processes whose real uid is uid; returns number signalled."""
+    pids = user_process_pids(uid)
+    if not pids:
+        return 0
+    killed = 0
+    denied: list[int] = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+        except ProcessLookupError:
+            continue
+        except OSError:
+            denied.append(pid)
+    if denied and hasattr(os, "setuid"):
+        # Root without CAP_KILL gets EPERM for uid-1000 targets; signal them
+        # from a tiny helper that switches to the target uid first.
+        try:
+            res = subprocess.run(
+                [sys.executable, "-c", _SIGNAL_AS_USER, str(uid)] + [str(p) for p in denied],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=8)
+            out = (res.stdout or "").strip().splitlines()
+            if out:
+                killed += max(0, int(out[-1]))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     return killed
 
 
