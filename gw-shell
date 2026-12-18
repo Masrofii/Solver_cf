@@ -1,0 +1,6 @@
+#!/bin/sh
+# SSH login shell wrapper for the gateway (set as the user's login shell).
+if [ "${1:-}" = "-c" ]; then
+    exec /usr/bin/python3 /usr/local/bin/gwshell.py --command "${2:-}"
+fi
+exec /usr/bin/python3 /usr/local/bin/gwshell.py --interactive
