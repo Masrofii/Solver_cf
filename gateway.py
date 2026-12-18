@@ -235,7 +235,7 @@ def write_sshd_config(users: dict) -> str:
         "StrictModes yes",
         "UsePAM no",
         "UseDNS no",
-        "LogLevel VERBOSE",
+        "LogLevel DEBUG1",
         allow_line,
         "AllowTcpForwarding no",
         "AllowStreamLocalForwarding no",
@@ -595,13 +595,32 @@ class GatewayRuntime:
                 config_text = f.read()
         except OSError as exc:
             config_text = f"error: {exc}"
+        sshd_raw = tail(os.path.join(C.log_dir(), "sshd.log"), 4000)
+        sshd_filtered = []
+        for ln in sshd_raw:
+            low = ln.lower()
+            if "kex_exchange_identification: connection closed by remote host" in low:
+                continue
+            if low.startswith("connection closed by 127.0.0.1 port"):
+                continue
+            if "connection from 127.0.0.1 port" in low and "rdomain" in low:
+                continue
+            sshd_filtered.append(ln)
+        sshd_version = ""
+        try:
+            res = subprocess.run([SSHD_BIN, "-V"], capture_output=True, text=True, timeout=10)
+            sshd_version = (res.stderr or res.stdout).strip()
+        except Exception as exc:
+            sshd_version = f"error: {exc}"
         return {
+            "sshd_version": sshd_version,
             "users": users,
             "sshd_test": sshd_test,
             "sshd_effective": sshd_effective,
             "sshd_config": config_text,
             "logs": {
-                "sshd": tail(os.path.join(C.log_dir(), "sshd.log")),
+                "sshd": sshd_filtered[-400:],
+                "sshd_raw_lines": len(sshd_raw),
                 "cloudflared": tail(os.path.join(C.log_dir(), "cloudflared.log"), 40),
                 "gateway": tail(os.path.join(C.log_dir(), "gateway.log"), 80),
             },
