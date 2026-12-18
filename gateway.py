@@ -128,6 +128,20 @@ def sync_linux_users(users: dict, runtime: "GatewayRuntime") -> None:
         except KeyError:
             runtime.log(f"user {name} missing after creation")
             continue
+        # OpenSSH with UsePAM=no denies login when the shadow password starts
+        # with "!": "User X not allowed because account is locked". Replace the
+        # useradd placeholder with "*" (no password can ever match, key-only).
+        try:
+            res = subprocess.run(["getent", "shadow", name], capture_output=True,
+                                 text=True, timeout=10)
+            if res.returncode == 0 and res.stdout:
+                fields = res.stdout.strip().split(":")
+                if len(fields) >= 2 and (fields[1].startswith("!") or fields[1] == ""):
+                    un = _run_cmd(["usermod", "-p", "*", name], runtime)
+                    if un.returncode == 0:
+                        runtime.log(f"account unlocked for key-only SSH: {name}")
+        except Exception as exc:
+            runtime.log(f"shadow lock check failed for {name}: {exc}")
         uid, gid = pw.pw_uid, pw.pw_gid
         os.makedirs(home, exist_ok=True)
         os.chown(home, uid, gid)
@@ -511,10 +525,18 @@ class GatewayRuntime:
                     lines = [ln.strip() for ln in f if ln.strip()]
                 for line in lines:
                     parts = line.split()
-                    if len(parts) < 2:
+                    # authorized_keys may start with options (comma list);
+                    # the key type token is the first ssh-/ecdsa-/sk- token.
+                    kidx = None
+                    for i, tok in enumerate(parts[:2]):
+                        if tok.startswith(("ssh-", "ecdsa-", "sk-")):
+                            kidx = i
+                            break
+                    if kidx is None or kidx + 1 >= len(parts):
+                        fingerprints.append("INVALID_LINE")
                         continue
                     try:
-                        blob = base64.b64decode(parts[1], validate=True)
+                        blob = base64.b64decode(parts[kidx + 1], validate=True)
                         digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
                         fingerprints.append("SHA256:" + digest)
                     except Exception:
