@@ -502,8 +502,18 @@ class GatewayRuntime:
                 return False, "component is not running"
             self.pending_repairs[component] = "admin-requested repair test"
             self.log(f"admin repair test requested for {component} pid={prob.pid}")
-            prob.kill()
-            return True, f"killed {component} pid={prob.pid}; auto-repair will restart it"
+            # Kill shortly after returning so this HTTP response can flush;
+            # killing cloudflared synchronously would cut the tunnel carrying it.
+            def _delayed_kill(p=prob, c=component) -> None:
+                time.sleep(0.5)
+                try:
+                    p.kill()
+                    self.log(f"admin repair test: killed {c} pid={p.pid}")
+                except OSError as exc:
+                    self.log(f"admin repair test: kill {c} failed: {exc}")
+            threading.Thread(target=_delayed_kill, daemon=True,
+                             name=f"repair-{component}").start()
+            return True, f"killing {component} pid={prob.pid} in 0.5s; auto-repair will restart it"
 
     def diagnostics(self) -> dict:
         """Protected debug snapshot: permissions, key fingerprints, sshd logs (no secrets)."""
