@@ -379,6 +379,75 @@ def directory_usage(path: str) -> int:
     return total
 
 
+def list_processes(proc: str = "/proc") -> list[dict]:
+    """Snapshot of processes visible in a /proc-like directory (no secrets).
+
+    Returns per-pid: pid, comm, cmdline (truncated), state, ppid, uid,
+    cpu_seconds (utime+stime), rss_mb, age_seconds (or None when /proc/uptime
+    is unavailable, e.g. in fake test trees).
+    """
+    try:
+        pids = [n for n in os.listdir(proc) if n.isdigit()]
+    except OSError:
+        return []
+    hz = 100
+    try:
+        hz = int(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, ValueError, OSError):
+        pass
+    now_ticks = None
+    try:
+        with open(os.path.join(proc, "uptime"), "r", encoding="ascii") as fh:
+            now_ticks = int(float(fh.read().split()[0]) * hz)
+    except (OSError, ValueError, IndexError):
+        pass
+    out: list[dict] = []
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "stat"), "r", encoding="ascii", errors="replace") as fh:
+                stat = fh.read()
+            l, r = stat.find("("), stat.rfind(")")
+            if l < 0 or r <= l:
+                continue
+            name = stat[l + 1:r]
+            fields = stat[r + 2:].split()
+            if len(fields) < 22:
+                continue
+            state = fields[0]
+            ppid = int(fields[1])
+            cpu_ticks = int(fields[11]) + int(fields[12])
+            rss_pages = int(fields[21])
+            starttime = int(fields[19])
+            uid = None
+            with open(os.path.join(proc, pid, "status"), "r", encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Uid:"):
+                        uid = int(line.split()[1])
+                        break
+            try:
+                with open(os.path.join(proc, pid, "cmdline"), "r", encoding="utf-8", errors="replace") as fh:
+                    cmdline = " ".join(fh.read().split("\0")).strip()
+            except OSError:
+                cmdline = ""
+            age = None
+            if now_ticks is not None and now_ticks >= starttime:
+                age = round((now_ticks - starttime) / hz, 1)
+            out.append({
+                "pid": int(pid),
+                "comm": name,
+                "cmdline": cmdline[:160] or name,
+                "state": state,
+                "ppid": ppid,
+                "uid": uid,
+                "cpu_seconds": round(cpu_ticks / hz, 2),
+                "rss_mb": round(rss_pages * 4096 / 1048576, 2),
+                "age_seconds": age,
+            })
+        except (OSError, ValueError, IndexError):
+            continue
+    return sorted(out, key=lambda p: p["pid"])
+
+
 def proc_status_fields(proc: str, pid: int) -> dict:
     """Read Name/Uid/PPid from /proc/<pid>/status (readable for any uid)."""
     info: dict = {}

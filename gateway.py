@@ -737,6 +737,14 @@ class GatewayRuntime:
         self.log(f"ADMIN delete user={name} (home data kept at {C.user_home(name)})")
         return 200, {"ok": True, "user": name, "home_kept": True}
 
+    def admin_processes(self) -> dict:
+        procs = C.list_processes()
+        markers = ("sshd", "cloudflared", "gateway.py", "tailscaled")
+        for p in procs:
+            hay = p["cmdline"] + " " + p["comm"]
+            p["managed"] = any(m in hay for m in markers)
+        return {"processes": procs, "count": len(procs)}
+
     def admin_logs(self, file_name: str, n: int) -> tuple[int, dict]:
         base = os.path.basename(file_name or "")
         allowed = {"gateway.log", "sshd.log", "cloudflared.log", "tailscale.log", "quota.log"}
@@ -1218,6 +1226,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 raw_n = (qs.get("n") or ["300"])[0]
                 status_code, payload = runtime.admin_logs(file_name, raw_n)
                 self._json(status_code, payload)
+                return
+            if path == "/admin/processes":
+                code = self._admin_auth()
+                if code:
+                    self._admin_unauthorized(code)
+                    return
+                self._json(200, runtime.admin_processes())
                 return
             if path == "/admin/diagnostics":
                 code = self._admin_auth()

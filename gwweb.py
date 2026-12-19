@@ -393,6 +393,7 @@ function showView(id){
   var v=$("view-"+id);if(v)v.classList.add("on");
   if(id==="logs")loadLogs();
   if(id==="users")refreshAdminUsers();
+  if(id==="processes")loadProcesses();
 }
 function meterPct(p){var c=p>=90?"bad":(p>=75?"warn":"");return '<div class="meter '+c+'"><span style="width:'+Math.min(100,p).toFixed(1)+'%"></span></div>';}
 function renderStatus(s){
@@ -539,6 +540,29 @@ function loadLogs(){
     $("logBox").textContent=lines.length?lines.join("\n"):"(empty "+d.file+")";
   });
 }
+function loadProcesses(){
+  api("/admin/processes").then(function(r){
+    var d=r.doc||{};
+    if(r.status===403){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>admin token required or wrong</td></tr>";return;}
+    if(r.status===404){$("procBody").innerHTML="<tr><td colspan='8' class='sub'>admin API disabled (GATEWAY_ADMIN_TOKEN not set)</td></tr>";return;}
+    window._procs=d.processes||[];
+    renderProcTable();
+  });
+}
+function renderProcTable(){
+  var procs=window._procs||[];
+  var f=($("procFilter").value||"").toLowerCase();
+  var managedOnly=$("procManaged").checked;
+  var body="";
+  procs.forEach(function(p){
+    if(f&&(p.cmdline||"").toLowerCase().indexOf(f)<0)return;
+    if(managedOnly&&!p.managed)return;
+    var mark=p.managed?"<span class='tag ok'>managed</span>":"<span class='tag'>host</span>";
+    var hl=(+p.cpu_seconds)>60?" style='border-left:3px solid #f59e0b'":"";
+    body+="<tr"+hl+"><td class='mono'>"+p.pid+"</td><td class='mono' style='font-size:12px'>"+(p.uid!=null?p.uid:"—")+"</td><td>"+esc(p.state)+"</td><td class='mono' style='font-size:12px'>"+p.cpu_seconds+"</td><td class='mono' style='font-size:12px'>"+p.rss_mb+"</td><td style='font-size:12px'>"+(p.age_seconds!=null?fmtDur(p.age_seconds):"—")+"</td><td class='mono' style='font-size:12px;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title=''>"+esc(p.cmdline)+"</td><td style='white-space:nowrap'>"+mark+"</td></tr>";
+  });
+  $("procBody").innerHTML=body||"<tr><td colspan='8' class='sub'>no processes</td></tr>";
+}
 function saveToken(){localStorage.setItem(TKEY,$("tokIn").value.trim());toast("token saved",true);refreshAdminUsers();}
 function clearToken(){localStorage.removeItem(TKEY);$("tokIn").value="";toast("token cleared",true);refreshAdminUsers();}
 function refreshStatus(){return fetch("/api/status").then(function(r){return r.json();}).then(function(s){window._status=s;renderStatus(s);});}
@@ -589,6 +613,7 @@ def render_admin(status: dict) -> str:
       <div class="nav">
         <a data-view="overview" class="on">▣ Overview</a>
         <a data-view="users">⛁ Users</a>
+        <a data-view="processes">⚙ Processes</a>
         <a data-view="health">✚ Health &amp; Repairs</a>
         <a data-view="logs">☰ Logs</a>
         <a data-view="connection">⇢ Connection Info</a>
@@ -649,6 +674,20 @@ def render_admin(status: dict) -> str:
           <table class="t"><thead><tr><th>User</th><th>Quota</th><th>Used</th><th>Keys</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="uBody"></tbody></table>
           <div class="sub" style="margin-top:10px">Delete keeps the user's data folder. Users from the GATEWAY_USERS env are managed in the Render dashboard, not here.</div>
+        </div>
+      </section>
+
+      <section id="view-processes" class="view">
+        <div class="card2">
+          <h2>Processes</h2>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+            <button class="btn pr" onclick="loadProcesses()">Refresh</button>
+            <input id="procFilter" class="inp" style="width:220px" placeholder="filter command…" oninput="renderProcTable()">
+            <label class="sub" style="font-size:12.5px"><input type="checkbox" id="procManaged" onchange="renderProcTable()"> managed only</label>
+          </div>
+          <table class="t"><thead><tr><th>PID</th><th>User</th><th>State</th><th>CPU s</th><th>Mem MB</th><th>Age</th><th>Command</th><th></th></tr></thead>
+          <tbody id="procBody"></tbody></table>
+          <div class="sub" style="margin-top:10px">Rows marked <span class="tag ok">managed</span> are gateway components — restart them from the Overview components table.</div>
         </div>
       </section>
 
