@@ -213,6 +213,59 @@ def main() -> int:
     if not os.path.isdir("/proc"):
         check("cleanup_session_active false without /proc", C.cleanup_session_active(12345) is False)
 
+    # admin guards (user-manager API validation, pure helpers)
+    saved_env_users = os.environ.get("GATEWAY_USERS")
+    os.environ["GATEWAY_USERS"] = json.dumps({"boss": {"pubkeys": [key2], "quota_mb": 32}})
+    env_names = C.env_user_names()
+    check("env_user_names parses GATEWAY_USERS", env_names == ["boss"], str(env_names))
+    os.environ["GATEWAY_USERS"] = "{not json"
+    check("env_user_names ignores invalid JSON", C.env_user_names() == [])
+    os.environ["GATEWAY_USERS"] = json.dumps({"boss": {"pubkeys": [key2], "quota_mb": 32}})
+    file_users = C.read_users_file()
+    check("upsert: reserved username rejected",
+          C.admin_upsert_error("root", [key1], 64, env_names, file_users)[1] == 400)
+    check("upsert: env user rejected (409)",
+          C.admin_upsert_error("boss", [key1], 64, env_names, file_users)[1] == 409)
+    check("upsert: invalid keys rejected",
+          C.admin_upsert_error("newbie", "!!!bad!!! x", 64, env_names, file_users)[1] == 400)
+    check("upsert: quota out of range rejected",
+          C.admin_upsert_error("newbie", [key1], 99999, env_names, file_users)[1] == 400
+          and C.admin_upsert_error("newbie", [key1], 0, env_names, file_users) is not None)
+    check("upsert: quota-only update of missing user -> 404",
+          C.admin_upsert_error("ghost", None, 64, env_names, file_users)[1] == 404)
+    check("upsert: new user with keys+quota accepted",
+          C.admin_upsert_error("newbie", [key1], 64, env_names, file_users) is None)
+    check("upsert: keys-only update of existing user accepted",
+          C.admin_upsert_error("admin", [key2], None, env_names, file_users) is None)
+    check("delete: env user rejected (409)",
+          C.admin_delete_error("boss", env_names, file_users, 3)[1] == 409)
+    check("delete: unknown file user -> 404",
+          C.admin_delete_error("ghost", env_names, file_users, 3)[1] == 404)
+    check("delete: last user rejected (409)",
+          C.admin_delete_error("admin", env_names, {"admin": {"pubkeys": [key1]}}, 1)[1] == 409)
+    check("delete: valid removal accepted",
+          C.admin_delete_error("nobody2", env_names, file_users, 3) is None)
+    if saved_env_users is None:
+        os.environ.pop("GATEWAY_USERS", None)
+    else:
+        os.environ["GATEWAY_USERS"] = saved_env_users
+
+    # admin manager page
+    admin_status = json.loads(json.dumps(status))
+    admin_status["relay"] = {"tailscale": {"configured": True, "alive": True,
+                                           "address": "gw.example.ts.net", "funnel": True,
+                                           "funnel_port": 22, "bootstrapping": False}}
+    page2 = gwweb.render_admin(admin_status)
+    for needle in ("SSH Gateway Manager", "GATEWAY_ADMIN_TOKEN", "gw.example.ts.net",
+                   "Tailscale direct", "127.0.0.1:2222", "cloudflared access tcp"):
+        check(f"admin page contains {needle!r}", needle in page2)
+    evil = json.loads(json.dumps(status))
+    evil["gateway"]["ssh_host"] = "x</script><script>bad</script>"
+    evil_page = gwweb.render_admin(evil)
+    check("admin page escapes embedded status", "</script><script>bad" not in evil_page)
+    check("admin page renders without relay block",
+          "SSH Gateway Manager" in gwweb.render_admin(status))
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 0 if FAIL == 0 else 1
 

@@ -289,6 +289,65 @@ def write_users_file(users: dict) -> None:
         pass
 
 
+def env_user_names() -> list[str]:
+    """Usernames defined in the GATEWAY_USERS env (managed outside the data file)."""
+    raw = os.environ.get("GATEWAY_USERS", "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    return sorted(n for n in parsed if valid_username(n))
+
+
+ADMIN_MAX_QUOTA_MB = 4096
+
+
+def admin_upsert_error(name, pubkeys, quota_mb, env_names, file_users) -> tuple[str, int] | None:
+    """Validate an admin user create/update. Returns (message, http_code) or None when ok.
+
+    pubkeys=None means "leave existing keys unchanged" (update-only edit).
+    """
+    if not valid_username(name):
+        return ("invalid username (lowercase a-z0-9_- , no reserved names)", 400)
+    if name in (env_names or []):
+        return ("user is defined in the GATEWAY_USERS env; change the Render env instead", 409)
+    if pubkeys is not None:
+        keys = normalize_pubkeys(pubkeys)
+        if not keys:
+            return ("at least one valid SSH public key is required", 400)
+    if pubkeys is None and name not in file_users:
+        return ("user does not exist", 404)
+    if quota_mb is not None:
+        try:
+            q = int(quota_mb)
+        except (TypeError, ValueError):
+            return ("quota_mb must be an integer", 400)
+        if not (1 <= q <= ADMIN_MAX_QUOTA_MB):
+            return (f"quota_mb must be between 1 and {ADMIN_MAX_QUOTA_MB}", 400)
+    return None
+
+
+def admin_delete_error(name, env_names, file_users, merged_count: int) -> tuple[str, int] | None:
+    """Validate an admin user removal. Returns (message, http_code) or None when ok.
+
+    merged_count = number of distinct users after merging file + env config;
+    removing the last one is refused so the gateway always has at least one account.
+    """
+    if not valid_username(name):
+        return ("invalid username", 400)
+    if name in (env_names or []):
+        return ("user is defined in the GATEWAY_USERS env and cannot be removed", 409)
+    if name not in file_users:
+        return ("user not found in the file config", 404)
+    if merged_count <= 1:
+        return ("cannot remove the last configured user", 409)
+    return None
+
+
 def quota_for_user(username: str) -> int:
     users = read_users_file()
     if username in users:
