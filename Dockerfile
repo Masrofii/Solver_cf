@@ -30,7 +30,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         util-linux \
         passwd \
         adduser \
-        tailscale \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=cloudflared /usr/local/bin/cloudflared /usr/local/bin/cloudflared

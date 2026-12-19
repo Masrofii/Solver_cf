@@ -435,17 +435,32 @@ class GatewayRuntime:
             elif name == "tailscale":
                 if not self.tailscale_configured:
                     return False
-                exe_daemon = shutil_which("tailscaled") or TAILSCALED_BIN
-                if not os.path.isfile(exe_daemon):
-                    self.log("tailscaled not installed in image; tailscale relay unavailable")
-                    self.health["components"]["tailscale"]["alive"] = False
-                    return False
                 ts_dir = os.path.join(C.state_dir(), "tailscale")
                 try:
                     os.makedirs(ts_dir, exist_ok=True)
                     os.chmod(ts_dir, 0o700)
                 except OSError:
                     pass
+                exe_daemon = shutil_which("tailscaled") or TAILSCALED_BIN
+                if not os.path.isfile(exe_daemon):
+                    # One-time runtime install (kept out of the image so builds stay lean).
+                    self.log("tailscaled not in image; attempting one-time apt install")
+                    try:
+                        subprocess.run(["apt-get", "update"], capture_output=True, text=True,
+                                      timeout=300)
+                        inst = subprocess.run(
+                            ["apt-get", "install", "-y", "--no-install-recommends", "tailscale"],
+                            capture_output=True, text=True, timeout=900)
+                        if inst.returncode != 0:
+                            self.log(f"apt install tailscale rc={inst.returncode}: "
+                                     f"{(inst.stderr or inst.stdout).strip()[-300:]}")
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        self.log(f"tailscale runtime install error: {exc}")
+                    exe_daemon = shutil_which("tailscaled") or TAILSCALED_BIN
+                if not os.path.isfile(exe_daemon):
+                    self.log("tailscaled unavailable (install failed); relay stays down")
+                    self.health["components"]["tailscale"]["alive"] = False
+                    return False
                 sock = os.path.join(ts_dir, "tailscaled.sock")
                 cmd = [exe_daemon, f"--state={ts_dir}", f"--socket={sock}", "--tun=userspace"]
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=handle,
@@ -550,7 +565,7 @@ class GatewayRuntime:
             if ok:
                 self.next_retry.pop(name, None)
             else:
-                self.next_retry[name] = time.time() + (30 if name == "tailscale" else 10)
+                self.next_retry[name] = time.time() + (600 if name == "tailscale" else 10)
             self.write_health_locked()
             return ok
 
