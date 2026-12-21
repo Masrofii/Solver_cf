@@ -15,6 +15,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 
@@ -134,28 +135,32 @@ class TestComboMigration(unittest.TestCase):
                     " FROM combos ORDER BY line"
                 ).fetchall()
                 self.assertEqual(len(rows), 2)
-                by_line = {r["line"]: dict(r) for r in rows}
                 self.assertEqual(
-                    by_line["example.com:alice:secret"]["url"], "example.com"
+                    [r["added_at"] for r in rows], [1700000000.0, 1700000001.0],
+                    "v0 added timestamps must be carried over (url still NULL pre-backfill)",
                 )
-                self.assertEqual(
-                    by_line["example.com:alice:secret"]["username"], "alice"
-                )
-                self.assertEqual(
-                    by_line["example.com:alice:secret"]["password"], "secret"
-                )
-                self.assertEqual(
-                    by_line["example.com:alice:secret"]["added_at"], 1700000000.0,
-                    "v0 added timestamp must be carried over",
-                )
-                self.assertEqual(by_line["plainline"]["url"], "")
-                self.assertEqual(by_line["plainline"]["username"], "plainline")
 
                 # the crash itself is gone: the v1 index on url exists and is usable
                 c.execute("SELECT COUNT(*) FROM combos WHERE url='example.com'")
 
                 # one-shot marker recorded
                 self.assertTrue(db_dump._migration_done(c, "v0_combos"))
+
+                # backfill now runs out-of-band; drive it to completion and assert
+                # the enriched fields it produces.
+                t = db_dump.start_combo_backfill(path)
+                if t is not None:
+                    t.join(timeout=30)
+                    self.assertEqual(t.is_alive(), False, "backfill thread must finish")
+                rows = c.execute(
+                    "SELECT line, url, username, password FROM combos ORDER BY line"
+                ).fetchall()
+                by_line = {r["line"]: dict(r) for r in rows}
+                self.assertEqual(by_line["example.com:alice:secret"]["url"], "example.com")
+                self.assertEqual(by_line["example.com:alice:secret"]["username"], "alice")
+                self.assertEqual(by_line["example.com:alice:secret"]["password"], "secret")
+                self.assertEqual(by_line["plainline"]["url"], "")
+                self.assertEqual(by_line["plainline"]["username"], "plainline")
             finally:
                 db_dump.reset()
 
@@ -208,6 +213,99 @@ class TestComboMigration(unittest.TestCase):
                 c = db_dump.init_db(path)
                 self.assertTrue(db_dump._migration_done(c, "v0_combos"))
                 self.assertEqual(db_dump.count_combos(db=c), 0)
+            finally:
+                db_dump.reset()
+
+
+class TestComboBackfill(unittest.TestCase):
+    """The backfill is a background, resumable job -- it must never block the
+    bot's polling start and must survive kill/restart without re-scanning."""
+
+    def _v1_with_nulls(self, path: str) -> sqlite3.Connection:
+        build_v0_combo_db(path)
+        db_dump.reset()
+        c = db_dump.init_db(path)
+        # undo any synchronous enrichment so we start from the real legacy state
+        c.execute("UPDATE combos SET url=NULL, username=NULL, password=NULL")
+        return c
+
+    def test_backfill_fills_nulls_and_persists_watermark(self):
+        with TempDir() as d:
+            path = os.path.join(d.dir, "combo_db.sqlite")
+            db_dump.reset()
+            try:
+                c = self._v1_with_nulls(path)
+                ids = [r[0] for r in c.execute("SELECT id FROM combos ORDER BY id")]
+                # simulate "boot N already backfilled the first row, then died"
+                c.execute(
+                    "UPDATE combos SET url=?, username=?, password=? WHERE id=?",
+                    ("example.com", "alice", "secret", ids[0]),
+                )
+                n = db_dump._backfill_combo_fields(c)
+                self.assertEqual(n, 1, "only the still-NULL row must be processed")
+                wm = db_dump._backfill_watermark(c)
+                self.assertEqual(wm, ids[-1], "watermark must reach the last row")
+                self.assertEqual(
+                    c.execute("SELECT COUNT(*) FROM combos WHERE url IS NULL").fetchone()[0],
+                    0,
+                )
+            finally:
+                db_dump.reset()
+
+    def test_backfill_resumes_from_watermark(self):
+        with TempDir() as d:
+            path = os.path.join(d.dir, "combo_db.sqlite")
+            db_dump.reset()
+            try:
+                c = self._v1_with_nulls(path)
+                ids = [r[0] for r in c.execute("SELECT id FROM combos ORDER BY id")]
+                # first "boot" processed only row 0, watermark persisted
+                c.execute(
+                    "UPDATE combos SET url=?, username=?, password=? WHERE id=?",
+                    ("example.com", "alice", "secret", ids[0]),
+                )
+                c.execute(
+                    "INSERT INTO migration_progress(name, watermark) VALUES('combo_backfill', ?)",
+                    (ids[0],),
+                )
+                n = db_dump._backfill_combo_fields(c, watermark=db_dump._backfill_watermark(c))
+                self.assertEqual(n, 1, "resume must skip already-done ids")
+                self.assertEqual(
+                    c.execute("SELECT COUNT(*) FROM combos WHERE url IS NULL").fetchone()[0],
+                    0,
+                )
+            finally:
+                db_dump.reset()
+
+    def test_start_combo_backfill_noop_once_done(self):
+        with TempDir() as d:
+            path = os.path.join(d.dir, "combo_db.sqlite")
+            db_dump.reset()
+            try:
+                c = self._v1_with_nulls(path)
+                db_dump._backfill_combo_fields(c)
+                db_dump._mark_migration(c, "v0_combo_backfill")
+                self.assertIsNone(
+                    db_dump.start_combo_backfill(path),
+                    "completed backfill must not spawn a thread on next boot",
+                )
+            finally:
+                db_dump.reset()
+
+    def test_start_combo_backfill_does_not_block(self):
+        """init_db + start_combo_backfill must return immediately even with a
+        pending backfill (this is what kept the production worker silent)."""
+        with TempDir() as d:
+            path = os.path.join(d.dir, "combo_db.sqlite")
+            db_dump.reset()
+            try:
+                c = self._v1_with_nulls(path)
+                t0 = time.time()
+                t = db_dump.start_combo_backfill(path)
+                self.assertLess(time.time() - t0, 5.0, "must not block startup")
+                self.assertIsNotNone(t, "pending NULLs must start the job")
+                t.join(timeout=30)
+                self.assertEqual(t.is_alive(), False)
             finally:
                 db_dump.reset()
 

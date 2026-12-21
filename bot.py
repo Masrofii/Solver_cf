@@ -1122,6 +1122,7 @@ def main() -> None:  # pragma: no cover
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN not set")
     db_dump.init_db()
+    db_dump.start_combo_backfill()   # background: never blocks polling startup
     load_state()
     start_inline_drain()
     build_app().run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)

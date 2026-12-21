@@ -12,12 +12,16 @@ Nothing in here touches the network.  Nothing in here prints secrets.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import sqlite3
 import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+log = logging.getLogger("db_dump")
+
 
 def host_tag() -> str:
     """Portable host identifier for worker ids (os.uname is Linux/macOS only)."""
@@ -87,6 +91,11 @@ CREATE INDEX IF NOT EXISTS idx_check_type ON check_results(type);
 CREATE TABLE IF NOT EXISTS migrations (
     name    TEXT PRIMARY KEY,
     done_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS migration_progress (
+    name      TEXT PRIMARY KEY,
+    watermark INTEGER NOT NULL DEFAULT 0    -- last processed combos.id (resume point)
 );
 """
 
@@ -194,7 +203,10 @@ def reset(path: Optional[str] = None) -> None:
 #                            CREATE INDEX ... ON combos(url) can never fail
 #   3. executescript(SCHEMA)  build the v1 tables + indexes (fresh combos table)
 #   4. _copy_legacy_combos    move combos_v0 rows into v1 combos (once, marked)
-#   5. _backfill_combo_fields  parse url/username/password out of each line
+#   5. start_combo_backfill   parse url/username/password out of each legacy
+#                             line -- runs in a background thread (resumable
+#                             watermark in migration_progress) so a multi-
+#                             million-row catch-up never blocks boot/polling
 # --------------------------------------------------------------------------- #
 
 def _table_cols(c: sqlite3.Connection, table: str) -> set:
@@ -291,28 +303,96 @@ def _copy_legacy_combos(c: sqlite3.Connection) -> int:
     return n
 
 
-def _backfill_combo_fields(c: sqlite3.Connection) -> int:
+def _backfill_combo_fields(c: sqlite3.Connection, watermark: int = 0,
+                           batch: int = 50000, log_every: int = 20) -> int:
     """v0 rows have no url/username/password: parse them out of the line.
 
-    One-time cost; later passes find no NULLs and stop immediately.
+    Resumable: the watermark (last processed combos.id) is persisted in
+    migration_progress, so a kill/restart mid-run never re-scans completed
+    ids.  Each batch is O(batch): the id-watermark makes the WHERE clause a
+    forward walk, and NULLs only ever get *filled*, so no row resurfaces.
+
+    Runs on a non-transactional (autocommit) connection; savepoints make the
+    batch atomic without assuming the caller is or is not in a transaction.
     """
     total = 0
+    last_wm = watermark
     while True:
         rows = c.execute(
-            "SELECT id, line FROM combos WHERE url IS NULL ORDER BY id LIMIT 5000"
+            "SELECT id, line FROM combos WHERE url IS NULL AND id > ?"
+            " ORDER BY id LIMIT ?",
+            (last_wm, batch),
         ).fetchall()
         if not rows:
             break
-        c.executemany(
-            "UPDATE combos SET url=?, username=?, password=? WHERE id=?",
-            [(*parse_ulp(r["line"]), r["id"]) for r in rows],
-        )
-        total += len(rows)
+        c.execute("SAVEPOINT combo_backfill_batch")
         try:
-            c.execute("COMMIT")
-        except sqlite3.OperationalError:
-            pass      # autocommit connection: batch already committed
+            c.executemany(
+                "UPDATE combos SET url=?, username=?, password=? WHERE id=?",
+                [(*parse_ulp(r["line"]), r["id"]) for r in rows],
+            )
+            last_wm = rows[-1]["id"]
+            total += len(rows)
+            c.execute(
+                "INSERT INTO migration_progress(name, watermark) VALUES('combo_backfill', ?)"
+                " ON CONFLICT(name) DO UPDATE SET watermark=excluded.watermark",
+                (last_wm,),
+            )
+            c.execute("RELEASE SAVEPOINT combo_backfill_batch")
+        except BaseException:
+            c.execute("ROLLBACK TO SAVEPOINT combo_backfill_batch")
+            c.execute("RELEASE SAVEPOINT combo_backfill_batch")
+            raise
+        if log_every and (total // batch) % log_every == 0:
+            log.info("combo backfill: %d rows, watermark=%d", total, last_wm)
     return total
+
+
+def _backfill_watermark(c: sqlite3.Connection) -> int:
+    if not _table_cols(c, "migration_progress"):
+        return 0
+    r = c.execute(
+        "SELECT watermark FROM migration_progress WHERE name='combo_backfill'"
+    ).fetchone()
+    return int(r[0]) if r else 0
+
+
+def start_combo_backfill(path: Optional[str] = None,
+                         force: bool = False) -> Optional[threading.Thread]:
+    """Run the legacy combo backfill in a daemon thread; never blocks startup.
+
+    The bot must be able to serve users while a multi-million-row catch-up
+    chews through (it only enriched columns that v0 rows lack, and new v1
+    inserts already carry their own parsed fields).  Safe to call on every
+    boot: it no-ops once no NULLs remain, unless force=True.
+    """
+    if not force and _migration_done(conn(path), "v0_combo_backfill"):
+        return None
+
+    def _run() -> None:
+        c = conn(path)
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS migration_progress ("
+            "name TEXT PRIMARY KEY, watermark INTEGER NOT NULL DEFAULT 0)"
+        )
+        wm = _backfill_watermark(c)
+        try:
+            n = _backfill_combo_fields(c, watermark=wm)
+            _mark_migration(c, "v0_combo_backfill")
+            if n:
+                log.info("combo backfill finished: %d rows", n)
+        except Exception:
+            log.exception("combo backfill failed (will resume next boot)")
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_run, name="combo-backfill", daemon=True)
+    t.start()
+    log.info("combo backfill started in background")
+    return t
 
 
 def init_db(path: Optional[str] = None) -> sqlite3.Connection:
@@ -321,7 +401,6 @@ def init_db(path: Optional[str] = None) -> sqlite3.Connection:
     _ensure_combo_cols(c)
     c.executescript(SCHEMA)
     _copy_legacy_combos(c)
-    _backfill_combo_fields(c)
     return c
 
 
