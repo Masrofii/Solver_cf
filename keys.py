@@ -1,808 +1,294 @@
-"""
-Key / licence / subscription system for the ULP Bot.
+"""keys.py -- access control.  Separate keys.db, never the combo DB.
 
-Storage: SQLite database at bot/keys.db (created automatically).
-Set KEYS_DB_PATH to point the database at a persistent volume in production,
-or set DATABASE_URL (postgresql://...) to use Postgres instead (e.g. Neon).
+Every gated handler goes through exactly one chain:
 
-Access model
-------------
-  • Admins                       → always authorised (unlimited).
-  • Key redeem (/redeem)         → lifetime access (plan='lifetime', no expiry).
-  • Paid plans (/buy, Crypto Pay)→ time-limited access (expires_at set).
-  • Everyone else (free tier)    → 1 extraction/download job per day.
+    _access_gate(uid) -> is_authorised(uid) -> (show plans if not)
 
-Tables
-------
-  keys(key, used, used_by, created_at)
-  users(user_id, plan, expires_at, authorised_at)      # authorised = active access
-  free_usage(user_id, day, count)                      # free-tier daily counter
-  payments(invoice_id, user_id, plan, days, status, created_at, paid_at)
+There is no second door: a new command that calls _access_gate cannot skip it,
+and a command that forgets to call it simply never runs.
 """
 
-import json
+from __future__ import annotations
+
 import os
-import random
+import secrets
 import sqlite3
 import string
 import threading
-from datetime import datetime, timedelta, timezone
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
-ADMIN_IDS: set[int] = {8550198013, 8319534224}
+KEYS_DB_PATH = os.environ.get("KEYS_DB_PATH", "./keys.db")
+OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)
+DEFAULT_PLAN_DAYS = 30
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    uid        INTEGER PRIMARY KEY,
+    plan       TEXT    NOT NULL DEFAULT 'free',
+    expires_at REAL,
+    banned     INTEGER NOT NULL DEFAULT 0,
+    locked     INTEGER NOT NULL DEFAULT 0,
+    note       TEXT,
+    created_at REAL    NOT NULL,
+    updated_at REAL    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS licenses (
+    code       TEXT PRIMARY KEY,
+    plan       TEXT    NOT NULL,
+    days       INTEGER NOT NULL,
+    issued_by  INTEGER,
+    issued_at  REAL    NOT NULL,
+    used_by    INTEGER,
+    used_at    REAL
+);
+CREATE INDEX IF NOT EXISTS idx_licenses_unused ON licenses(used_by);
+CREATE TABLE IF NOT EXISTS audit (
+    id     INTEGER PRIMARY KEY,
+    ts     REAL NOT NULL,
+    actor  INTEGER,
+    action TEXT NOT NULL,
+    target TEXT,
+    meta   TEXT
+);
+"""
+
+PLAN_LABEL = {"free": "Free", "vip": "VIP", "vip_pro": "VIP Pro"}
 
 
-def _env_admin_ids() -> set[int]:
-    """Extra admins from ADMIN_IDS / OWNER_ID env (comma-separated)."""
-    out: set[int] = set()
-    for name in ("ADMIN_IDS", "OWNER_ID"):
-        for part in os.environ.get(name, "").replace(";", ",").split(","):
-            part = part.strip()
-            if part.isdigit():
-                out.add(int(part))
-    return out
+def connect(path: Optional[str] = None) -> sqlite3.Connection:
+    c = sqlite3.connect(path or KEYS_DB_PATH, timeout=60.0, isolation_level=None,
+                        check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA busy_timeout=60000")
+    c.executescript(SCHEMA)
+    return c
 
 
-ADMIN_IDS |= _env_admin_ids()
-
-FREE_DAILY_LIMIT = 1  # free (unsubscribed) extraction/download jobs per day
-
-_DB_PATH = os.environ.get(
-    "KEYS_DB_PATH",
-    os.path.join(os.path.dirname(__file__), "keys.db"),
-)
-_LEGACY_JSON = os.path.join(os.path.dirname(__file__), "keys_db.json")
-
-_DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-_USE_PG = _DATABASE_URL.startswith(("postgres://", "postgresql://"))
-
+_local = threading.local()
+_all: Dict[sqlite3.Connection, Tuple[int, str]] = {}   # conn -> (owner tid, abspath)
 _lock = threading.Lock()
+_epoch = 0
 
 
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _now_iso() -> str:
-    return _now().isoformat()
-
-
-def _today() -> str:
-    return _now().strftime("%Y-%m-%d")
-
-
-# ── connection / schema ────────────────────────────────────────────────────────
-
-class _PgConn:
-    """Minimal sqlite3-like wrapper over one shared psycopg2 connection.
-    Callers already serialise access with _lock."""
-
-    _raw = None
-
-    @classmethod
-    def _get(cls):
-        import psycopg2
-        if cls._raw is None or cls._raw.closed:
-            cls._raw = psycopg2.connect(
-                _DATABASE_URL, connect_timeout=15,
-                keepalives=1, keepalives_idle=30,
-                keepalives_interval=10, keepalives_count=3,
-            )
-        return cls._raw
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        raw = type(self)._raw
-        if raw is None or raw.closed:
-            return False
+def reset(path: Optional[str] = None) -> None:
+    """Close cached handles (tests, or after KEYS_DB_PATH changes)."""
+    global _epoch
+    target = os.path.abspath(path) if path else None
+    with _lock:
+        _epoch += 1
+        doomed = [c for c, (_tid, p) in _all.items() if target is None or p == target]
+        for c in doomed:
+            _all.pop(c, None)
+    cache = getattr(_local, "conns", None) or {}
+    for p in list(cache):
+        if target is None or p == target:
+            cache.pop(p, None)
+    for c in doomed:
         try:
-            if exc_type:
-                raw.rollback()
-            else:
-                raw.commit()
+            c.close()
         except Exception:
-            try:
-                raw.close()
-            except Exception:
-                pass
-        return False
-
-    def execute(self, sql: str, params=()):
-        import psycopg2
-        sql = sql.replace("?", "%s")
-        for attempt in (1, 2):
-            raw = self._get()
-            try:
-                cur = raw.cursor()
-                cur.execute(sql, tuple(params))
-                return cur
-            except (psycopg2.OperationalError, psycopg2.InterfaceError):
-                try:
-                    raw.close()
-                except Exception:
-                    pass
-                if attempt == 2:
-                    raise
-
-
-def _connect():
-    if _USE_PG:
-        return _PgConn()
-    conn = sqlite3.connect(_DB_PATH, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    return conn
-
-
-_PG_SCHEMA = [
-    "CREATE TABLE IF NOT EXISTS keys (key TEXT PRIMARY KEY, used INTEGER NOT NULL DEFAULT 0,"
-    " used_by BIGINT, created_at TEXT)",
-    "CREATE TABLE IF NOT EXISTS users (user_id TEXT PRIMARY KEY, plan TEXT, expires_at TEXT,"
-    " authorised_at TEXT)",
-    "CREATE TABLE IF NOT EXISTS free_usage (user_id TEXT NOT NULL, day TEXT NOT NULL,"
-    " count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, day))",
-    "CREATE TABLE IF NOT EXISTS payments (invoice_id BIGINT PRIMARY KEY, user_id TEXT NOT NULL,"
-    " plan TEXT, days INTEGER, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT, paid_at TEXT)",
-    "CREATE TABLE IF NOT EXISTS orders (order_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,"
-    " plan TEXT NOT NULL, days INTEGER NOT NULL, usd DOUBLE PRECISION NOT NULL,"
-    " address TEXT NOT NULL, amount_sat BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',"
-    " txid TEXT, created_at TEXT, expires_at TEXT, paid_at TEXT)",
-    "CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)",
-    "CREATE TABLE IF NOT EXISTS banned (user_id TEXT PRIMARY KEY, reason TEXT, banned_at TEXT,"
-    " banned_by BIGINT)",
-    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
-]
-
-
-def _column_names(conn, table: str) -> set[str]:
-    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-
-
-def _init() -> None:
-    if _USE_PG:
-        with _lock, _connect() as conn:
-            for stmt in _PG_SCHEMA:
-                conn.execute(stmt)
-            # Upgrade older Postgres schemas that predate plan/expiry columns.
-            for stmt in (
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS plan TEXT",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS expires_at TEXT",
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS authorised_at TEXT",
-            ):
-                try:
-                    conn.execute(stmt)
-                except Exception:
-                    pass
-        _migrate_legacy_json()
-        return
-    with _lock, _connect() as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS keys ("
-            "  key TEXT PRIMARY KEY,"
-            "  used INTEGER NOT NULL DEFAULT 0,"
-            "  used_by INTEGER,"
-            "  created_at TEXT"
-            ")"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS users ("
-            "  user_id TEXT PRIMARY KEY,"
-            "  plan TEXT,"
-            "  expires_at TEXT,"
-            "  authorised_at TEXT"
-            ")"
-        )
-        # Upgrade older schemas that lacked plan/expires_at columns.
-        cols = _column_names(conn, "users")
-        if "plan" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN plan TEXT")
-            conn.execute("UPDATE users SET plan='lifetime' WHERE plan IS NULL")
-        if "expires_at" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN expires_at TEXT")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS free_usage ("
-            "  user_id TEXT NOT NULL,"
-            "  day TEXT NOT NULL,"
-            "  count INTEGER NOT NULL DEFAULT 0,"
-            "  PRIMARY KEY (user_id, day)"
-            ")"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS payments ("
-            "  invoice_id INTEGER PRIMARY KEY,"
-            "  user_id TEXT NOT NULL,"
-            "  plan TEXT,"
-            "  days INTEGER,"
-            "  status TEXT NOT NULL DEFAULT 'pending',"
-            "  created_at TEXT,"
-            "  paid_at TEXT"
-            ")"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS orders ("
-            "  order_id TEXT PRIMARY KEY,"
-            "  user_id TEXT NOT NULL,"
-            "  plan TEXT NOT NULL,"
-            "  days INTEGER NOT NULL,"
-            "  usd REAL NOT NULL,"
-            "  address TEXT NOT NULL,"
-            "  amount_sat INTEGER NOT NULL,"
-            "  status TEXT NOT NULL DEFAULT 'pending',"   # pending|detected|paid|expired
-            "  txid TEXT,"
-            "  created_at TEXT,"
-            "  expires_at TEXT,"
-            "  paid_at TEXT"
-            ")"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status)"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS banned ("
-            "  user_id TEXT PRIMARY KEY,"
-            "  reason TEXT,"
-            "  banned_at TEXT,"
-            "  banned_by INTEGER"
-            ")"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS settings ("
-            "  key TEXT PRIMARY KEY,"
-            "  value TEXT"
-            ")"
-        )
-    _migrate_legacy_json()
-
-
-def _migrate_legacy_json() -> None:
-    """One-time import of any existing keys_db.json into SQLite (lifetime access)."""
-    if not os.path.exists(_LEGACY_JSON):
-        return
-    try:
-        with open(_LEGACY_JSON, "r") as f:
-            data = json.load(f)
-    except Exception:
-        return
-
-    with _lock, _connect() as conn:
-        for key, entry in (data.get("keys") or {}).items():
-            conn.execute(
-                "INSERT INTO keys(key, used, used_by, created_at) "
-                "VALUES(?,?,?,?) ON CONFLICT(key) DO NOTHING",
-                (key, 1 if entry.get("used") else 0, entry.get("used_by"), _now_iso()),
-            )
-        for user_id in (data.get("users") or {}).keys():
-            conn.execute(
-                "INSERT INTO users(user_id, plan, expires_at, authorised_at) "
-                "VALUES(?,?,?,?) ON CONFLICT(user_id) DO NOTHING",
-                (str(user_id), "lifetime", None, _now_iso()),
-            )
-    try:
-        os.rename(_LEGACY_JSON, _LEGACY_JSON + ".imported")
-    except Exception:
-        pass
-
-
-# ── access ─────────────────────────────────────────────────────────────────────
-
-def is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_IDS
-
-
-def _row(conn, user_id: int):
-    return conn.execute(
-        "SELECT plan, expires_at FROM users WHERE user_id=?", (str(user_id),)
-    ).fetchone()
-
-
-def is_authorised(user_id: int) -> bool:
-    """True if the user has active paid/lifetime access (admins always)."""
-    if is_admin(user_id):
-        return True
-    with _lock, _connect() as conn:
-        row = _row(conn, user_id)
-    if row is None:
-        return False
-    plan, expires_at = row
-    if not expires_at:          # lifetime / key redeem
-        return True
-    try:
-        return datetime.fromisoformat(expires_at) > _now()
-    except Exception:
-        return False
-
-
-def access_status(user_id: int) -> dict:
-    """Return {'authorised', 'plan', 'expires_at', 'admin'}."""
-    if is_admin(user_id):
-        return {"authorised": True, "plan": "admin", "expires_at": None, "admin": True}
-    with _lock, _connect() as conn:
-        row = _row(conn, user_id)
-    if row is None:
-        return {"authorised": False, "plan": None, "expires_at": None, "admin": False}
-    plan, expires_at = row
-    authorised = (not expires_at) or (
-        _safe_dt(expires_at) is not None and _safe_dt(expires_at) > _now()
-    )
-    return {"authorised": authorised, "plan": plan, "expires_at": expires_at, "admin": False}
-
-
-def _safe_dt(s):
-    try:
-        return datetime.fromisoformat(s)
-    except Exception:
-        return None
-
-
-def grant_plan(user_id: int, plan_name: str, days: int) -> str:
-    """
-    Grant/extend a time-limited plan. If the user already has active time,
-    the new duration stacks on top of the remaining time. Lifetime users
-    stay lifetime. Returns the new expiry ISO string (or 'lifetime').
-    """
-    with _lock, _connect() as conn:
-        row = _row(conn, user_id)
-        base = _now()
-        if row is not None:
-            plan, expires_at = row
-            if not expires_at:          # already lifetime — nothing to add
-                return "lifetime"
-            cur = _safe_dt(expires_at)
-            if cur is not None and cur > base:
-                base = cur
-        new_expiry = (base + timedelta(days=days)).isoformat()
-        conn.execute(
-            "INSERT INTO users(user_id, plan, expires_at, authorised_at) "
-            "VALUES(?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan, "
-            "expires_at=excluded.expires_at",
-            (str(user_id), plan_name, new_expiry, _now_iso()),
-        )
-    return new_expiry
-
-
-# ── keys ───────────────────────────────────────────────────────────────────────
-
-def generate_keys(n: int = 1) -> list[str]:
-    chars = string.ascii_uppercase + string.digits
-    new_keys: list[str] = []
-    with _lock, _connect() as conn:
-        while len(new_keys) < n:
-            key = "-".join("".join(random.choices(chars, k=5)) for _ in range(4))
-            cur = conn.execute(
-                "INSERT INTO keys(key, used, used_by, created_at) VALUES(?,0,NULL,?) "
-                "ON CONFLICT(key) DO NOTHING",
-                (key, _now_iso()),
-            )
-            if cur.rowcount > 0:
-                new_keys.append(key)
-    return new_keys
-
-
-def redeem_key(user_id: int, key: str) -> tuple[bool, str]:
-    """Redeem a key → lifetime access. Atomic."""
-    key = key.strip().upper()
-    with _lock, _connect() as conn:
-        row = _row(conn, user_id)
-        if row is not None and not row[1]:   # already lifetime
-            return False, "✅ You are already authorised."
-
-        entry = conn.execute("SELECT used FROM keys WHERE key=?", (key,)).fetchone()
-        if entry is None:
-            return False, "❌ Invalid key."
-        if entry[0]:
-            return False, "❌ Key already used."
-
-        cur = conn.execute(
-            "UPDATE keys SET used=1, used_by=? WHERE key=? AND used=0", (user_id, key)
-        )
-        if cur.rowcount == 0:
-            return False, "❌ Key already used."
-        conn.execute(
-            "INSERT INTO users(user_id, plan, expires_at, authorised_at) "
-            "VALUES(?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET plan='lifetime', expires_at=NULL",
-            (str(user_id), "lifetime", None, _now_iso()),
-        )
-    return True, "✅ Key accepted — you now have lifetime access!"
-
-
-# ── free tier ──────────────────────────────────────────────────────────────────
-
-def free_uses_left(user_id: int) -> int:
-    with _lock, _connect() as conn:
-        row = conn.execute(
-            "SELECT count FROM free_usage WHERE user_id=? AND day=?",
-            (str(user_id), _today()),
-        ).fetchone()
-    used = row[0] if row else 0
-    return max(0, FREE_DAILY_LIMIT - used)
-
-
-def try_consume_free_use(user_id: int) -> bool:
-    """Atomically consume one free daily use. Returns True if allowed."""
-    with _lock, _connect() as conn:
-        day = _today()
-        row = conn.execute(
-            "SELECT count FROM free_usage WHERE user_id=? AND day=?",
-            (str(user_id), day),
-        ).fetchone()
-        used = row[0] if row else 0
-        if used >= FREE_DAILY_LIMIT:
-            return False
-        conn.execute(
-            "INSERT INTO free_usage(user_id, day, count) VALUES(?,?,1) "
-            "ON CONFLICT(user_id, day) DO UPDATE SET count=free_usage.count+1",
-            (str(user_id), day),
-        )
-    return True
-
-
-# ── payments ───────────────────────────────────────────────────────────────────
-
-def create_payment(invoice_id: int, user_id: int, plan: str, days: int) -> None:
-    with _lock, _connect() as conn:
-        conn.execute(
-            "INSERT INTO payments(invoice_id, user_id, plan, days, status, created_at) "
-            "VALUES(?,?,?,?, 'pending', ?) "
-            "ON CONFLICT(invoice_id) DO UPDATE SET user_id=excluded.user_id, "
-            "plan=excluded.plan, days=excluded.days, status=excluded.status, "
-            "created_at=excluded.created_at, paid_at=NULL",
-            (int(invoice_id), str(user_id), plan, int(days), _now_iso()),
-        )
-
-
-def get_pending_payments() -> list[dict]:
-    with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT invoice_id, user_id, plan, days FROM payments WHERE status='pending'"
-        ).fetchall()
-    return [
-        {"invoice_id": r[0], "user_id": int(r[1]), "plan": r[2], "days": r[3]}
-        for r in rows
-    ]
-
-
-def get_payment(invoice_id: int) -> dict | None:
-    with _lock, _connect() as conn:
-        r = conn.execute(
-            "SELECT invoice_id, user_id, plan, days, status FROM payments WHERE invoice_id=?",
-            (int(invoice_id),),
-        ).fetchone()
-    if not r:
-        return None
-    return {"invoice_id": r[0], "user_id": int(r[1]), "plan": r[2], "days": r[3], "status": r[4]}
-
-
-def mark_payment_paid(invoice_id: int) -> bool:
-    """
-    Mark a pending payment as paid. Returns True only if this call performed
-    the transition (so the caller grants access exactly once).
-    """
-    with _lock, _connect() as conn:
-        cur = conn.execute(
-            "UPDATE payments SET status='paid', paid_at=? "
-            "WHERE invoice_id=? AND status='pending'",
-            (_now_iso(), int(invoice_id)),
-        )
-        return cur.rowcount > 0
-
-
-def expire_payment(invoice_id: int) -> None:
-    with _lock, _connect() as conn:
-        conn.execute(
-            "UPDATE payments SET status='expired' WHERE invoice_id=? AND status='pending'",
-            (int(invoice_id),),
-        )
-
-
-# ── LTC orders (direct on-chain payment) ────────────────────────────────────
-
-def create_order(order_id: str, user_id: int, plan: str, days: int, usd: float,
-                 address: str, amount_sat: int, ttl_seconds: int) -> None:
-    now = _now()
-    exp = (now + timedelta(seconds=ttl_seconds)).isoformat()
-    with _lock, _connect() as conn:
-        conn.execute(
-            "INSERT INTO orders(order_id, user_id, plan, days, usd, "
-            "address, amount_sat, status, created_at, expires_at) "
-            "VALUES(?,?,?,?,?,?,?, 'pending', ?, ?) "
-            "ON CONFLICT(order_id) DO UPDATE SET user_id=excluded.user_id, "
-            "plan=excluded.plan, days=excluded.days, usd=excluded.usd, "
-            "address=excluded.address, amount_sat=excluded.amount_sat, "
-            "status=excluded.status, txid=NULL, created_at=excluded.created_at, "
-            "expires_at=excluded.expires_at, paid_at=NULL",
-            (order_id, str(user_id), plan, int(days), float(usd),
-             address, int(amount_sat), now.isoformat(), exp),
-        )
-
-
-def used_amounts(address: str) -> set[int]:
-    """Amounts (litoshi) currently reserved by open orders on this address —
-    used to guarantee each new order gets a unique, unambiguous amount."""
-    with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT amount_sat FROM orders "
-            "WHERE address=? AND status IN ('pending','detected')",
-            (address,),
-        ).fetchall()
-    return {int(r[0]) for r in rows}
-
-
-def get_order(order_id: str) -> dict | None:
-    with _lock, _connect() as conn:
-        r = conn.execute(
-            "SELECT order_id, user_id, plan, days, usd, address, amount_sat, "
-            "status, txid, created_at, expires_at FROM orders WHERE order_id=?",
-            (order_id,),
-        ).fetchone()
-    if not r:
-        return None
-    return {
-        "order_id": r[0], "user_id": int(r[1]), "plan": r[2], "days": r[3],
-        "usd": r[4], "address": r[5], "amount_sat": r[6], "status": r[7],
-        "txid": r[8], "created_at": r[9], "expires_at": r[10],
-    }
-
-
-def open_orders() -> list[dict]:
-    """All pending/detected orders (for the background watcher)."""
-    with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT order_id, user_id, plan, days, usd, address, amount_sat, "
-            "status, txid, created_at, expires_at FROM orders "
-            "WHERE status IN ('pending','detected')"
-        ).fetchall()
-    return [{
-        "order_id": r[0], "user_id": int(r[1]), "plan": r[2], "days": r[3],
-        "usd": r[4], "address": r[5], "amount_sat": r[6], "status": r[7],
-        "txid": r[8], "created_at": r[9], "expires_at": r[10],
-    } for r in rows]
-
-
-def mark_order_detected(order_id: str, txid: str) -> bool:
-    """Flag that a matching tx was seen in the mempool (0-conf). Idempotent —
-    returns True only on the pending→detected transition."""
-    with _lock, _connect() as conn:
-        cur = conn.execute(
-            "UPDATE orders SET status='detected', txid=? "
-            "WHERE order_id=? AND status='pending'",
-            (txid, order_id),
-        )
-        return cur.rowcount > 0
-
-
-def mark_order_paid(order_id: str, txid: str) -> bool:
-    """Settle a confirmed order exactly once. Returns True only if this call
-    performed the transition (caller grants VIP exactly once)."""
-    with _lock, _connect() as conn:
-        cur = conn.execute(
-            "UPDATE orders SET status='paid', txid=?, paid_at=? "
-            "WHERE order_id=? AND status IN ('pending','detected')",
-            (txid, _now_iso(), order_id),
-        )
-        return cur.rowcount > 0
-
-
-def expire_order(order_id: str) -> None:
-    with _lock, _connect() as conn:
-        conn.execute(
-            "UPDATE orders SET status='expired' "
-            "WHERE order_id=? AND status IN ('pending','detected')",
-            (order_id,),
-        )
-
-
-def expire_stale_orders() -> None:
-    with _lock, _connect() as conn:
-        conn.execute(
-            "UPDATE orders SET status='expired' "
-            "WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < ?",
-            (_now_iso(),),
-        )
-
-
-def active_amount_index(address: str) -> dict[int, dict]:
-    """amount_sat → order dict, for fast matching of a scanned deposit."""
-    return {o["amount_sat"]: o for o in open_orders() if o["address"] == address}
-
-
-def txid_used(txid: str, exclude_order: str = "") -> bool:
-    """True if another order already claimed this txid (one tx = one order)."""
-    with _lock, _connect() as conn:
-        r = conn.execute(
-            "SELECT 1 FROM orders WHERE txid=? AND order_id<>? "
-            "AND status IN ('detected','paid') LIMIT 1",
-            (txid, exclude_order),
-        ).fetchone()
-    return r is not None
-
-
-# ── admin management ─────────────────────────────────────────────────────────
-
-def grant_lifetime(user_id: int) -> None:
-    with _lock, _connect() as conn:
-        conn.execute(
-            "INSERT INTO users(user_id, plan, expires_at, authorised_at) "
-            "VALUES(?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET plan='lifetime', expires_at=NULL",
-            (str(user_id), "lifetime", None, _now_iso()),
-        )
-
-
-def revoke_access(user_id: int) -> bool:
-    with _lock, _connect() as conn:
-        cur = conn.execute("DELETE FROM users WHERE user_id=?", (str(user_id),))
-        return cur.rowcount > 0
-
-
-def revenue_usd() -> float:
-    with _lock, _connect() as conn:
-        r = conn.execute(
-            "SELECT COALESCE(SUM(usd),0) FROM orders WHERE status='paid'"
-        ).fetchone()
-    return float(r[0] or 0)
-
-
-# ── stats ──────────────────────────────────────────────────────────────────────
-
-def stats() -> dict:
-    with _lock, _connect() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
-        used = conn.execute("SELECT COUNT(*) FROM keys WHERE used=1").fetchone()[0]
-        users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        lifetime = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE expires_at IS NULL"
-        ).fetchone()[0]
-        active_paid = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE expires_at IS NOT NULL AND expires_at > ?",
-            (_now_iso(),),
-        ).fetchone()[0]
-        paid_total = conn.execute(
-            "SELECT COUNT(*) FROM payments WHERE status='paid'"
-        ).fetchone()[0]
-        orders_paid = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE status='paid'"
-        ).fetchone()[0]
-        orders_open = conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE status IN ('pending','detected')"
-        ).fetchone()[0]
-        rev = conn.execute(
-            "SELECT COALESCE(SUM(usd),0) FROM orders WHERE status='paid'"
-        ).fetchone()[0]
-    return {
-        "total_keys": total, "used": used, "unused": total - used,
-        "users": users, "lifetime": lifetime, "active_paid": active_paid,
-        "payments_paid": paid_total,
-        "orders_paid": orders_paid, "orders_open": orders_open,
-        "revenue_usd": float(rev or 0),
-    }
-
-
-# ── bans ─────────────────────────────────────────────────────────────────────
-
-def ban_user(user_id: int, reason: str = "", by: int = 0) -> bool:
-    with _lock, _connect() as conn:
-        conn.execute(
-            "INSERT INTO banned(user_id, reason, banned_at, banned_by) "
-            "VALUES(?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason, "
-            "banned_at=excluded.banned_at, banned_by=excluded.banned_by",
-            (str(user_id), reason or "", _now_iso(), by),
-        )
-    return True
-
-
-def unban_user(user_id: int) -> bool:
-    with _lock, _connect() as conn:
-        cur = conn.execute("DELETE FROM banned WHERE user_id=?", (str(user_id),))
-        return cur.rowcount > 0
-
-
-def is_banned(user_id: int) -> bool:
-    with _lock, _connect() as conn:
-        r = conn.execute(
-            "SELECT 1 FROM banned WHERE user_id=?", (str(user_id),)
-        ).fetchone()
-    return r is not None
-
-
-def ban_info(user_id: int) -> dict | None:
-    with _lock, _connect() as conn:
-        r = conn.execute(
-            "SELECT user_id, reason, banned_at, banned_by FROM banned WHERE user_id=?",
-            (str(user_id),),
-        ).fetchone()
-    if not r:
-        return None
-    return {"user_id": r[0], "reason": r[1], "banned_at": r[2], "banned_by": r[3]}
-
-
-def banned_list(limit: int = 50) -> list[dict]:
-    with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT user_id, reason, banned_at FROM banned "
-            "ORDER BY banned_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return [{"user_id": r[0], "reason": r[1], "banned_at": r[2]} for r in rows]
-
-
-# ── global settings (bot lock / maintenance mode) ────────────────────────────
-
-def set_setting(key: str, value: str) -> None:
-    with _lock, _connect() as conn:
-        conn.execute(
-            "INSERT INTO settings(key, value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, value),
-        )
-
-
-def get_setting(key: str, default: str = "") -> str:
-    with _lock, _connect() as conn:
-        r = conn.execute(
-            "SELECT value FROM settings WHERE key=?", (key,)
-        ).fetchone()
-    return r[0] if r else default
-
-
-def set_locked(locked: bool, message: str = "") -> None:
-    set_setting("bot_locked", "1" if locked else "0")
-    if message:
-        set_setting("lock_message", message)
-
-
-def is_locked() -> tuple[bool, str]:
-    locked = get_setting("bot_locked", "0") == "1"
-    msg = get_setting("lock_message", "")
-    return locked, msg
-
-
-# ── admin listings ───────────────────────────────────────────────────────────
-
-def all_user_ids(limit: int = 100000) -> list[int]:
-    """Every user id ever seen (users table + orders + free_usage)."""
-    with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT user_id FROM users "
-            "UNION SELECT user_id FROM orders "
-            "UNION SELECT user_id FROM free_usage "
-            f"LIMIT {int(limit)}"
-        ).fetchall()
-    ids = []
-    for (u,) in rows:
+            pass
+
+
+def db() -> sqlite3.Connection:
+    """One handle per thread -- sharing a single connection lets two callers
+    trample each other's BEGIN/COMMIT (the redeem path opens a transaction)."""
+    p = os.path.abspath(KEYS_DB_PATH)
+    cache = getattr(_local, "conns", None)
+    if cache is None:
+        cache = _local.conns = {}
+    hit = cache.get(p)
+    if hit is not None and hit[0] == _epoch:
+        return hit[1]
+    if hit is not None:
         try:
-            ids.append(int(u))
-        except (TypeError, ValueError):
-            continue
-    return ids
+            hit[1].close()
+        except Exception:
+            pass
+    c = connect(p)
+    cache[p] = (_epoch, c)
+    with _lock:
+        _all[c] = (threading.get_ident(), p)
+    return c
 
 
-def vip_users(limit: int = 30) -> list[dict]:
-    with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT user_id, plan, expires_at FROM users "
-            "ORDER BY authorised_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return [{"user_id": r[0], "plan": r[1], "expires_at": r[2]} for r in rows]
+def _audit(actor: Optional[int], action: str, target: str = "", meta: str = "") -> None:
+    db().execute(
+        "INSERT INTO audit(ts,actor,action,target,meta) VALUES(?,?,?,?,?)",
+        (time.time(), actor, action, target, meta),
+    )
 
 
-def recent_orders(limit: int = 15) -> list[dict]:
-    with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT order_id, user_id, plan, usd, status, created_at FROM orders "
-            "ORDER BY created_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return [
-        {"order_id": r[0], "user_id": r[1], "plan": r[2],
-         "usd": r[3], "status": r[4], "created_at": r[5]}
-        for r in rows
-    ]
+def ensure_user(uid: int, note: str = "") -> Dict[str, Any]:
+    now = time.time()
+    db().execute(
+        "INSERT OR IGNORE INTO users(uid,plan,expires_at,banned,locked,note,created_at,updated_at)"
+        " VALUES(?, 'free', NULL, 0, 0, ?, ?, ?)",
+        (uid, note, now, now),
+    )
+    return get_user(uid)
 
 
-# Initialise on import.
-_init()
+def get_user(uid: int) -> Dict[str, Any]:
+    row = db().execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()
+    if row is None:
+        return ensure_user(uid)
+    return dict(row)
+
+
+def is_admin(uid: int) -> bool:
+    return bool(OWNER_ID) and int(uid) == int(OWNER_ID)
+
+
+def is_authorised(uid: int) -> bool:
+    if is_admin(uid):
+        return True
+    u = get_user(uid)
+    if u["banned"] or u["locked"]:
+        return False
+    if u["plan"] == "free":
+        return False
+    exp = u["expires_at"]
+    return bool(exp) and float(exp) > time.time()
+
+
+def remaining_days(uid: int) -> int:
+    u = get_user(uid)
+    exp = u.get("expires_at")
+    if not exp:
+        return 0
+    return max(0, int((float(exp) - time.time()) // 86400))
+
+
+def _new_code() -> str:
+    alphabet = string.ascii_uppercase + string.digits
+    body = "".join(secrets.choice(alphabet) for _ in range(20))
+    return "-".join(body[i:i + 5] for i in range(0, 20, 5))
+
+
+def issue(plan: str = "vip", days: int = DEFAULT_PLAN_DAYS, issued_by: Optional[int] = None,
+          count: int = 1) -> List[str]:
+    codes = []
+    now = time.time()
+    for _ in range(max(1, min(count, 100))):
+        code = _new_code()
+        db().execute(
+            "INSERT INTO licenses(code,plan,days,issued_by,issued_at) VALUES(?,?,?,?,?)",
+            (code, plan, int(days), issued_by, now),
+        )
+        codes.append(code)
+    _audit(issued_by, "issue", ",".join(codes[:3]), f"{plan}/{days}d x{len(codes)}")
+    return codes
+
+
+def redeem(uid: int, code: str) -> Dict[str, Any]:
+    """Atomic: mark the license used and extend the user in one transaction."""
+    code = (code or "").strip().upper()
+    c = db()
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        row = c.execute("SELECT * FROM licenses WHERE code=?", (code,)).fetchone()
+        if row is None:
+            c.execute("ROLLBACK")
+            return {"ok": False, "reason": "unknown code"}
+        if row["used_by"] is not None:
+            c.execute("ROLLBACK")
+            return {"ok": False, "reason": "already used"}
+        u = get_user(uid)
+        base = float(u["expires_at"] or 0)
+        start = max(base, time.time())
+        new_exp = start + int(row["days"]) * 86400
+        c.execute(
+            "UPDATE licenses SET used_by=?, used_at=? WHERE code=? AND used_by IS NULL",
+            (uid, time.time(), code),
+        )
+        c.execute(
+            "UPDATE users SET plan=?, expires_at=?, updated_at=? WHERE uid=?",
+            (row["plan"], new_exp, time.time(), uid),
+        )
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except Exception:
+            pass          # sqlite already unwound it
+        raise
+    _audit(uid, "redeem", str(uid), code)
+    return {"ok": True, "plan": row["plan"], "expires_at": new_exp, "days": row["days"]}
+
+
+def grant(uid: int, plan: str = "vip", days: int = DEFAULT_PLAN_DAYS,
+          actor: Optional[int] = None) -> Dict[str, Any]:
+    u = ensure_user(uid)
+    base = float(u["expires_at"] or 0)
+    start = max(base, time.time())
+    exp = start + int(days) * 86400
+    db().execute(
+        "UPDATE users SET plan=?, expires_at=?, updated_at=? WHERE uid=?",
+        (plan, exp, time.time(), uid),
+    )
+    _audit(actor, "grant", str(uid), f"{plan}/{days}d")
+    return {"uid": uid, "plan": plan, "expires_at": exp}
+
+
+def revoke(uid: int, actor: Optional[int] = None) -> bool:
+    cur = db().execute(
+        "UPDATE users SET plan='free', expires_at=NULL, updated_at=? WHERE uid=?",
+        (time.time(), uid),
+    )
+    _audit(actor, "revoke", str(uid))
+    return cur.rowcount > 0
+
+
+def set_flag(uid: int, field: str, value: int, actor: Optional[int] = None) -> bool:
+    if field not in ("banned", "locked"):
+        raise ValueError("bad field")
+    cur = db().execute(
+        f"UPDATE users SET {field}=?, updated_at=? WHERE uid=?", (value, time.time(), uid)
+    )
+    _audit(actor, field, str(uid), str(value))
+    return cur.rowcount > 0
+
+
+def ban(uid: int, actor: Optional[int] = None) -> bool:
+    return set_flag(uid, "banned", 1, actor)
+
+
+def unban(uid: int, actor: Optional[int] = None) -> bool:
+    return set_flag(uid, "banned", 0, actor)
+
+
+def lock(uid: int, actor: Optional[int] = None) -> bool:
+    return set_flag(uid, "locked", 1, actor)
+
+
+def unlock(uid: int, actor: Optional[int] = None) -> bool:
+    return set_flag(uid, "locked", 0, actor)
+
+
+def list_active(limit: int = 500) -> List[Dict[str, Any]]:
+    now = time.time()
+    rows = db().execute(
+        "SELECT uid,plan,expires_at FROM users WHERE plan!='free' AND expires_at>?"
+        " AND banned=0 AND locked=0 ORDER BY expires_at LIMIT ?",
+        (now, limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def gate(uid: int) -> Dict[str, Any]:
+    """The single gate.  Every gated handler calls this, nothing else."""
+    if is_admin(uid):
+        return {"ok": True, "reason": "admin", "plan": "owner"}
+    u = get_user(uid)
+    if u["banned"]:
+        return {"ok": False, "reason": "banned", "plan": u["plan"]}
+    if u["locked"]:
+        return {"ok": False, "reason": "locked", "plan": u["plan"]}
+    if not is_authorised(uid):
+        return {"ok": False, "reason": "no_subscription", "plan": u["plan"]}
+    return {"ok": True, "reason": "subscriber", "plan": u["plan"],
+            "days_left": remaining_days(uid)}

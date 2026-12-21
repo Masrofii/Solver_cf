@@ -1,135 +1,119 @@
-"""Smart extraction logic for filtering lines, URLs, and email:password pairs by domain."""
+"""extractor.py -- pull ULP lines out of arbitrary text and stealer-log blobs.
+
+Two shapes are supported:
+
+    url:user:pass                      (already ULP)
+    URL\nUSER\nPASS  /  URL: ...        (stealer dump, block form)
+
+Everything here is pure: text in, lines out.
+"""
+
+from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
+from typing import Dict, Iterable, Iterator, List, Optional
 
-EMAIL_RE = re.compile(
-    r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.IGNORECASE
-)
+import combo
 
-URL_RE = re.compile(
-    r"https?://[^\s\"'<>()\[\]{}]+", re.IGNORECASE
-)
-
-DOMAIN_RE = re.compile(
-    r"^(?:https?://)?(?:www\.)?([A-Za-z0-9.\-]+\.[A-Za-z]{2,})", re.IGNORECASE
-)
+URL_LINE = re.compile(r"^(?:https?|ftp)://\S+$|^[a-z0-9.\-]+\.[a-z]{2,}(?::\d+)?/\S*$", re.I)
+KEY_LINE = re.compile(r"^(?:url|host|site|login|user|username|pass|password|e-?mail)\s*[:=]\s*(.+)$", re.I)
+SOFT_LINE = re.compile(r"^(?:software|application|browser|profile)\s*[:=]\s*(.+)$", re.I)
 
 
-def normalize_domain(raw: str) -> str:
-    """Clean a user-supplied domain into a bare host like 'gmail.com'."""
-    raw = raw.strip().lower()
-    raw = raw.lstrip("@")
-    if "://" in raw:
-        parsed = urlparse(raw)
-        raw = parsed.netloc or parsed.path
-    raw = raw.split("/")[0]
-    if raw.startswith("www."):
-        raw = raw[4:]
-    return raw.strip()
+def _clean(raw: str) -> str:
+    return raw.strip().strip("\ufeff").replace("\x00", "")
 
 
-def _host_matches(host: str, domain: str) -> bool:
-    host = host.lower()
-    if host.startswith("www."):
-        host = host[4:]
-    return host == domain or host.endswith("." + domain)
+def _join_block(url: str, user: str, pw: str) -> Optional[str]:
+    url, user, pw = url.strip(), user.strip(), pw.strip()
+    if not (url and user and pw):
+        return None
+    if len(url) > 300 or len(user) > 200 or len(pw) > 400:
+        return None
+    if ":" in user:
+        return None
+    if len(url.split(":", 1)[0]) > 5 and "://" not in url:
+        url = "https://" + url
+    return f"{url}:{user}:{pw}"
 
 
-def extract_emails(lines, domain):
-    """Return full lines that contain an email whose host matches the domain.
-
-    Keeps the whole line (so email:password pairs stay intact).
-    """
-    results = []
-    for line in lines:
-        matched = False
-        for m in EMAIL_RE.finditer(line):
-            host = m.group(0).split("@", 1)[1]
-            if _host_matches(host, domain):
-                matched = True
-                break
-        if matched:
-            results.append(line.strip())
-    return results
-
-
-def extract_urls(lines, domain):
-    """Return individual URLs whose host matches the domain."""
-    results = []
-    for line in lines:
-        for m in URL_RE.finditer(line):
-            url = m.group(0).rstrip(".,;)\u201d\"'")
-            host = urlparse(url).netloc
-            if host and _host_matches(host, domain):
-                results.append(url)
-    return results
+def iter_ulp(text: str) -> Iterator[str]:
+    """Yield ULP lines from mixed text, handling 3-line stealer blocks."""
+    buf: List[str] = []
+    for raw in text.splitlines():
+        line = _clean(raw)
+        if not line:
+            buf.clear()
+            continue
+        if line.count(":") >= 2 and URL_LINE.match(line.split(":")[0] + "//x"):
+            yield line
+            buf.clear()
+            continue
+        if URL_LINE.match(line):
+            buf = [line]
+            continue
+        if buf and len(buf) == 1:
+            buf.append(line)
+            continue
+        if buf and len(buf) == 2:
+            joined = _join_block(buf[0], buf[1], line)
+            if joined:
+                yield joined
+            buf.clear()
+            continue
+        buf.clear()
 
 
-def extract_lines(lines, domain):
-    """Return full lines that mention the domain anywhere."""
-    needle = domain.lower()
-    results = []
-    for line in lines:
-        if needle in line.lower():
-            results.append(line.strip())
-    return results
-
-
-def dedupe(items):
-    """Remove duplicates while preserving order, dropping empties."""
+def extract_text(text: str, keyword: str = "", domain: str = "", limit: int = 0) -> List[str]:
+    out: List[str] = []
     seen = set()
-    out = []
-    for it in items:
-        it = it.strip()
-        if not it:
+    for line in iter_ulp(text):
+        if keyword and keyword.lower() not in line.lower():
             continue
-        key = it.lower()
-        if key in seen:
+        if domain:
+            host = line.split("://", 1)[-1].split("/")[0].split(":")[0].lower()
+            if host != domain.lower() and not host.endswith("." + domain.lower()):
+                continue
+        if line in seen:
             continue
-        seen.add(key)
-        out.append(it)
+        seen.add(line)
+        out.append(line)
+        if limit and len(out) >= limit:
+            break
     return out
 
 
-def detect_domains(text, limit=8):
-    """Find the most common email/url domains in the text for smart suggestions."""
-    counts = {}
-    for m in EMAIL_RE.finditer(text):
-        host = m.group(0).split("@", 1)[1].lower()
-        if host.startswith("www."):
-            host = host[4:]
-        counts[host] = counts.get(host, 0) + 1
-    for m in URL_RE.finditer(text):
-        host = urlparse(m.group(0)).netloc.lower()
-        if host.startswith("www."):
-            host = host[4:]
-        if host:
-            counts[host] = counts.get(host, 0) + 1
-    ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
-    return ranked[:limit]
+def extract_from_file(path: str, keyword: str = "", limit: int = 0) -> List[str]:
+    out: List[str] = []
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+        if b"\x00" in head:
+            return out
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in combo.iter_ulp_lines(fh):
+                if keyword and keyword.lower() not in line.lower():
+                    continue
+                out.append(line)
+                if limit and len(out) >= limit:
+                    return out
+    except OSError:
+        return out
+    return out
 
 
-def extract(text, domain, mode="auto"):
-    """Main entry. mode: 'emails' | 'urls' | 'lines' | 'auto'.
+def profile_label(path: str) -> Optional[str]:
+    """'.../Passwords.txt' inside a stealer tree -> the profile name."""
+    parts = path.replace("\\", "/").split("/")
+    if len(parts) >= 3:
+        return parts[-3]
+    return None
 
-    'auto' picks the richest result among emails/urls/lines.
-    Returns (results_list, used_mode).
-    """
-    domain = normalize_domain(domain)
-    lines = text.splitlines()
 
-    if mode == "emails":
-        return dedupe(extract_emails(lines, domain)), "emails"
-    if mode == "urls":
-        return dedupe(extract_urls(lines, domain)), "urls"
-    if mode == "lines":
-        return dedupe(extract_lines(lines, domain)), "lines"
-
-    emails = dedupe(extract_emails(lines, domain))
-    urls = dedupe(extract_urls(lines, domain))
-    if emails:
-        return emails, "emails"
-    if urls:
-        return urls, "urls"
-    return dedupe(extract_lines(lines, domain)), "lines"
+def stats(lines: Iterable[str]) -> Dict[str, int]:
+    total = 0
+    domains: set = set()
+    for line in lines:
+        total += 1
+        domains.add(line.split(":", 1)[0].split("://")[-1].split("/")[0].lower())
+    return {"lines": total, "domains": len(domains)}

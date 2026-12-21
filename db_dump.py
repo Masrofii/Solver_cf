@@ -1,669 +1,751 @@
-"""
-db_dump.py — persistent, deduped ULP combo database + pattern extractors.
+"""db_dump.py -- SQLite single source of truth + the 36-type key extractor.
 
-What it does
-------------
-* Maintains one SQLite store (COMBO_DB) keyed by lowercased combo line.
-  Inserting is UPSERT-style: identical lines collapse to one row regardless of
-  which source file they came from ("no dups").
-* count(), search(), insert_files(), stats() work against the DB.
-* Pattern extractors for API keys (AI keys, generic) and IP:port services
-  (rdp/3389, ssh/22, vnc/5900, proxy/8080/3128/1080 ...).
+Three tables, one file, WAL:
 
-CLI
----
-  python db_dump.py stats [--db path]
-  python db_dump.py insert <files...> [--db path] [--tag name]
-  python db_dump.py search KEYWORD [--db path] [--limit N] [--mode combo|mail_pass|...]
-  python db_dump.py apikeys [--db path] [--limit N]
-  python db_dump.py ipports [--db path] [--limit N]
+    combos         deduped ULP lines ("line" is UNIQUE -- that *is* the dedupe key)
+    queue          claim-based work queue, one consumer per row
+    check_results  24h probe cache, keyed by sha256(type:value), values hashed
 
-The DB is the same file the cron worker uses, so /combo answers come from
-"all my ULPs, deduped, no dupes".
+Nothing in here touches the network.  Nothing in here prints secrets.
 """
 
 from __future__ import annotations
 
-import argparse
+import hashlib
 import os
 import re
 import sqlite3
-import sys
+import threading
 import time
-from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
+def host_tag() -> str:
+    """Portable host identifier for worker ids (os.uname is Linux/macOS only)."""
+    try:
+        return os.uname().nodename
+    except AttributeError:  # Windows
+        import socket
+        return socket.gethostname()
 
-import combo  # noqa: E402
 
-COMBO_DB = os.environ.get(
-    "COMBO_DB_PATH",
-    str(ROOT / "combo_db.sqlite"),
+DB_PATH = os.environ.get("COMBO_DB_PATH", "./combo_db.sqlite")
+
+STALE_CLAIM_SECONDS = 900          # a claim older than this is reclaimable
+CHECK_CACHE_TTL = 86400            # 24h
+MAX_EXTRACT_BYTES = int(os.environ.get("MAX_EXTRACT_BYTES", str(8 * 1024 ** 3)))
+
+PRAGMAS: Tuple[Tuple[str, Any], ...] = (
+    ("journal_mode", "WAL"),
+    ("synchronous", "NORMAL"),
+    ("busy_timeout", 60000),
+    ("mmap_size", 4 * 1024 ** 3),
+    ("cache_size", -524288),
+    ("temp_store", "MEMORY"),
+    ("foreign_keys", "ON"),
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS combos (
+    id        INTEGER PRIMARY KEY,
+    line      TEXT    NOT NULL UNIQUE,
+    url       TEXT,
+    username  TEXT,
+    password  TEXT,
+    source    TEXT,
+    added_at  REAL    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_combos_added ON combos(added_at);
+CREATE INDEX IF NOT EXISTS idx_combos_domain ON combos(url);
+
+CREATE TABLE IF NOT EXISTS queue (
+    id         INTEGER PRIMARY KEY,
+    item_path  TEXT    NOT NULL UNIQUE,
+    item_kind  TEXT    NOT NULL DEFAULT 'file',   -- file | url | forward
+    item_ref   TEXT,                              -- chat_id:message_id / original url
+    status     TEXT    NOT NULL DEFAULT 'queued', -- queued | claimed | done | failed
+    worker_id  TEXT,
+    claimed_at REAL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    done_at    REAL,
+    note       TEXT,
+    created_at REAL    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_queue_status ON queue(status, id);
+CREATE INDEX IF NOT EXISTS idx_queue_claim ON queue(status, claimed_at);
+
+CREATE TABLE IF NOT EXISTS check_results (
+    key        TEXT PRIMARY KEY,   -- sha256(type:value)
+    type       TEXT NOT NULL,
+    value_hash TEXT NOT NULL,      -- sha256(value) -- never the cleartext
+    status     TEXT NOT NULL,      -- valid | invalid | unknown
+    detail     TEXT,
+    checked_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_check_type ON check_results(type);
+"""
+
+_local = threading.local()
+_all_conns: Dict[sqlite3.Connection, Tuple[int, str]] = {}   # conn -> (owner tid, abspath)
+_conns_lock = threading.Lock()
+_epoch = 0                       # bumped by reset(); stale handles are reopened
+
+
+# --------------------------------------------------------------------------- #
+# connection
+# --------------------------------------------------------------------------- #
+
+def connect(path: Optional[str] = None) -> sqlite3.Connection:
+    """Open a fully-pragma'd connection."""
+    conn = sqlite3.connect(
+        path or DB_PATH, timeout=60.0, isolation_level=None, check_same_thread=False
+    )
+    conn.row_factory = sqlite3.Row
+    for pragma, value in PRAGMAS:
+        try:
+            conn.execute(f"PRAGMA {pragma}={value}")
+        except sqlite3.DatabaseError:
+            pass
+    return conn
+
+
+def _sweep_dead_conns() -> None:
+    """Close handles whose owning thread has exited (keeps long-lived workers tidy)."""
+    with _conns_lock:
+        if len(_all_conns) <= 16:
+            return
+        live = {t.ident for t in threading.enumerate()}
+        dead = [c for c, (tid, _p) in _all_conns.items() if tid not in live]
+        for c in dead:
+            _all_conns.pop(c, None)
+    for c in dead:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+def conn(path: Optional[str] = None) -> sqlite3.Connection:
+    """One connection per (thread, db path).
+
+    SQLite transactions belong to a connection, so handing one connection to
+    every thread lets two workers stomp each other's BEGIN/COMMIT ("cannot
+    commit - no transaction is active" and silently lost batches).  Each thread
+    gets its own handle instead; WAL + busy_timeout=60000 + BEGIN IMMEDIATE
+    serialise writers across threads, which is what SQLite is designed for.
+    """
+    p = os.path.abspath(path or DB_PATH)
+    cache = getattr(_local, "conns", None)
+    if cache is None:
+        cache = _local.conns = {}
+    hit = cache.get(p)
+    if hit is not None and hit[0] == _epoch:
+        return hit[1]
+    if hit is not None:
+        try:
+            hit[1].close()
+        except Exception:
+            pass
+    c = connect(p)
+    cache[p] = (_epoch, c)
+    with _conns_lock:
+        _all_conns[c] = (threading.get_ident(), p)
+    _sweep_dead_conns()
+    return c
+
+
+def reset(path: Optional[str] = None) -> None:
+    """Close cached connections (tests, or after DB_PATH changes)."""
+    global _epoch
+    target = os.path.abspath(path) if path else None
+    with _conns_lock:
+        _epoch += 1
+        doomed = [c for c, (_tid, p) in _all_conns.items()
+                  if target is None or p == target]
+        for c in doomed:
+            _all_conns.pop(c, None)
+    cache = getattr(_local, "conns", None) or {}
+    for p in list(cache):
+        if target is None or p == target:
+            cache.pop(p, None)
+    for c in doomed:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+def init_db(path: Optional[str] = None) -> sqlite3.Connection:
+    c = conn(path)
+    c.executescript(SCHEMA)
+    return c
+
+
+# --------------------------------------------------------------------------- #
+# combos
+# --------------------------------------------------------------------------- #
+
+_ULP_RE = re.compile(
+    r"^(?P<url>[^\s:]+://[^\s:]+|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?|[a-z0-9.\-]+\.[a-z]{2,}(?::\d+)?)"
+    r":(?P<user>[^:\s]+):(?P<pass>.+)$",
+    re.IGNORECASE,
 )
 
 
-# ── connection / schema ───────────────────────────────────────────────────────
-
-def connect(db_path: str = COMBO_DB) -> sqlite3.Connection:
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(db_path, timeout=60)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    con.execute("PRAGMA busy_timeout=60000")
-    con.execute("PRAGMA mmap_size=4294967296")
-    con.execute("PRAGMA cache_size=-524288")
-    con.execute("PRAGMA temp_store=MEMORY")
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS combos (
-            k      TEXT PRIMARY KEY,
-            v      TEXT NOT NULL,
-            src    TEXT NOT NULL DEFAULT '',
-            n      INTEGER NOT NULL DEFAULT 1,
-            added  REAL NOT NULL
-        )
-    """)
-    con.execute("CREATE INDEX IF NOT EXISTS idx_combos_v ON combos(v)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_combos_src ON combos(src)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_combos_added ON combos(added)")
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS ingested (
-            unique_id   TEXT PRIMARY KEY,
-            name        TEXT NOT NULL,
-            size        INTEGER NOT NULL,
-            ingested_at REAL NOT NULL
-        )
-    """)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS dump_queue (
-            unique_id   TEXT PRIMARY KEY,
-            name        TEXT NOT NULL,
-            size        INTEGER NOT NULL,
-            chat_id     TEXT,
-            message_id  INTEGER,
-            chat_label  TEXT,
-            state       TEXT NOT NULL DEFAULT 'queued',
-            queued_at   REAL NOT NULL
-        )
-    """)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS channels (
-            chat_id     TEXT PRIMARY KEY,
-            title       TEXT,
-            username    TEXT,
-            last_scan   REAL NOT NULL DEFAULT 0,
-            last_yield  INTEGER NOT NULL DEFAULT 0,
-            total_yield INTEGER NOT NULL DEFAULT 0
-        )
-    """)
-    return con
+def parse_ulp(line: str) -> Tuple[str, str, str]:
+    """url:user:pass -> (url, user, pass).  Never raises."""
+    line = line.strip()
+    m = _ULP_RE.match(line)
+    if m:
+        return m.group("url"), m.group("user"), m.group("pass")
+    parts = line.split(":", 2)
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    if len(parts) == 2:
+        return parts[0], parts[1], ""
+    return "", line, ""
 
 
-def record_channel(chat_id, title: str = "", username: str = "",
-                   found: int = 0, db_path: str = COMBO_DB) -> None:
-    """Remember a chat's ULP yield so future scans hit productive chats first
-    and skip dead ones (smart search)."""
-    if not chat_id:
-        return
-    con = connect(db_path)
-    try:
-        _retry(lambda: con.execute(
-            """INSERT INTO channels (chat_id, title, username, last_scan,
-               last_yield, total_yield) VALUES (?,?,?,?,?,?)
-               ON CONFLICT(chat_id) DO UPDATE SET
-               title=excluded.title, username=excluded.username,
-               last_scan=excluded.last_scan, last_yield=excluded.last_yield,
-               total_yield=channels.total_yield + excluded.last_yield""",
-            (str(chat_id), title or "", (username or "").lstrip("@"),
-             time.time(), int(found or 0), int(found or 0))))
-        _retry(con.commit)
-    finally:
-        con.close()
-
-
-def known_channels(db_path: str = COMBO_DB, limit: int = 200):
-    """Channels ordered by yield (best first) for fast re-scans."""
-    con = connect(db_path)
-    try:
-        rows = [dict(chat_id=c, title=t, username=u, last_scan=ls,
-                     last_yield=ly, total_yield=ty)
-                for c, t, u, ls, ly, ty in _retry(lambda: con.execute(
-                    "SELECT chat_id, title, username, last_scan, last_yield, "
-                    "total_yield FROM channels "
-                    "ORDER BY (last_yield > 0) DESC, total_yield DESC, "
-                    "last_scan DESC LIMIT ?", (limit,)).fetchall())]
-    finally:
-        con.close()
-    return rows
-
-
-def queue_files(rows, db_path: str = COMBO_DB):
-    """Insert found ULP files into the persistent dump queue.
-    Returns number newly queued (skips already queued/done)."""
-    con = connect(db_path)
-    added = 0
-    batch = []
-    for r in rows:
-        uid = r.get("unique_id") or ""
-        if not uid:
+def insert_combos(
+    lines: Iterable[str], source: Optional[str] = None, db: Optional[sqlite3.Connection] = None
+) -> int:
+    """Dedupe-insert; returns how many rows were new.  One transaction."""
+    c = db or conn()
+    now = time.time()
+    rows = []
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line or len(line) > 4096:
             continue
-        batch.append((uid, r.get("name") or "", int(r.get("size") or 0),
-                      str(r.get("chat_id") or ""), int(r.get("message_id") or 0),
-                      r.get("chat") or "", time.time()))
-        if len(batch) >= 500:
-            cur = con.executemany(
-                "INSERT OR IGNORE INTO dump_queue "
-                "(unique_id, name, size, chat_id, message_id, chat_label, queued_at) "
-                "VALUES (?,?,?,?,?,?,?)", batch)
-            added += cur.rowcount
-            batch = []
-    if batch:
-        cur = con.executemany(
-            "INSERT OR IGNORE INTO dump_queue "
-            "(unique_id, name, size, chat_id, message_id, chat_label, queued_at) "
-            "VALUES (?,?,?,?,?,?,?)", batch)
-        added += cur.rowcount
-    con.commit()
-    con.close()
-    return added
-
-
-def pending_queue(db_path: str = COMBO_DB, limit: int = 5000):
-    """Return rows still needing ingestion (state != done)."""
-    con = connect(db_path)
+        url, user, pw = parse_ulp(line)
+        rows.append((line, url, user, pw, source, now))
+    if not rows:
+        return 0
+    before = c.total_changes
+    c.execute("BEGIN IMMEDIATE")
     try:
-        rows = [dict(
-            unique_id=u, name=n, size=s, chat_id=c, message_id=m,
-            chat=l, state=st)
-            for u, n, s, c, m, l, st in _retry(lambda: con.execute(
-                "SELECT unique_id, name, size, chat_id, message_id, chat_label, state "
-                "FROM dump_queue WHERE state != 'done' ORDER BY queued_at "
-                "LIMIT ?", (limit,)).fetchall())]
-    finally:
-        con.close()
-    return rows
+        c.executemany(
+            "INSERT OR IGNORE INTO combos(line,url,username,password,source,added_at)"
+            " VALUES(?,?,?,?,?,?)",
+            rows,
+        )
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass          # sqlite already unwound it
+        raise
+    return c.total_changes - before
 
 
-def mark_queue_done(unique_id: str, db_path: str = COMBO_DB) -> None:
-    if not unique_id:
-        return
-    con = connect(db_path)
+def count_combos(db: Optional[sqlite3.Connection] = None) -> int:
+    return int((db or conn()).execute("SELECT COUNT(*) FROM combos").fetchone()[0])
+
+
+def combo_stats(db: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    c = db or conn()
+    total = count_combos(c)
+    domains = int(c.execute("SELECT COUNT(DISTINCT url) FROM combos").fetchone()[0] or 0)
+    last = c.execute("SELECT MAX(added_at) FROM combos").fetchone()[0]
+    return {"total": total, "domains": domains, "last_added": last}
+
+
+def search_combos(
+    keyword: str = "",
+    limit: int = 50,
+    mode: str = "line",
+    db: Optional[sqlite3.Connection] = None,
+) -> List[str]:
+    """substring search.  mode='line' -> full ULP line, 'combo' -> user:pass."""
+    c = db or conn()
+    limit = max(1, min(int(limit), 5000))
+    if keyword:
+        rows = c.execute(
+            "SELECT url,username,password,line FROM combos WHERE line LIKE ?"
+            " ORDER BY id DESC LIMIT ?",
+            (f"%{keyword}%", limit),
+        ).fetchall()
+    else:
+        rows = c.execute(
+            "SELECT url,username,password,line FROM combos ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    if mode == "combo":
+        return [f"{r['username']}:{r['password']}" for r in rows]
+    return [r["line"] for r in rows]
+
+
+def iter_combos(db: Optional[sqlite3.Connection] = None, chunk: int = 5000) -> Iterator[str]:
+    c = db or conn()
+    for row in c.execute("SELECT line FROM combos ORDER BY id"):
+        yield row["line"]
+
+
+# --------------------------------------------------------------------------- #
+# claim-based queue
+# --------------------------------------------------------------------------- #
+
+def enqueue(
+    item_path: str,
+    kind: str = "file",
+    ref: Optional[str] = None,
+    db: Optional[sqlite3.Connection] = None,
+) -> int:
+    c = db or conn()
+    cur = c.execute(
+        "INSERT OR IGNORE INTO queue(item_path,item_kind,item_ref,status,created_at)"
+        " VALUES(?,?,?,'queued',?)",
+        (item_path, kind, ref, time.time()),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def claim_queue_batch(
+    n: int = 50,
+    worker_id: Optional[str] = None,
+    now: Optional[float] = None,
+    db: Optional[sqlite3.Connection] = None,
+    stale_after: float = STALE_CLAIM_SECONDS,
+    kinds: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Atomically claim up to n rows.
+
+    A row is claimable when it is 'queued', or when it is 'claimed' but the
+    claim is older than `stale_after` seconds (worker died mid-batch).  Two
+    workers calling this concurrently can never get the same row, and a crash
+    never causes duplicate work because the row is not re-handed-out until the
+    claim goes stale.
+    """
+    c = db or conn()
+    worker_id = worker_id or f"{host_tag()}_{os.getpid()}"
+    now = time.time() if now is None else now
+    cutoff = now - stale_after
+    out: List[Dict[str, Any]] = []
+    c.execute("BEGIN IMMEDIATE")
     try:
-        _retry(lambda: con.execute(
-            "UPDATE dump_queue SET state='done' WHERE unique_id=?", (unique_id,)))
-        _retry(con.commit)
-    finally:
-        con.close()
-
-
-def queue_stats(db_path: str = COMBO_DB) -> dict:
-    con = connect(db_path)
-    try:
-        q = con.execute(
-            "SELECT state, COUNT(*) FROM dump_queue GROUP BY state").fetchall()
-    finally:
-        con.close()
-    out = {"queued": 0, "done": 0}
-    for st, n in q:
-        out[st] = n
+        kind_sql = ""
+        kind_args: List[Any] = []
+        if kinds:
+            kind_sql = " AND item_kind IN (" + ",".join("?" * len(kinds)) + ")"
+            kind_args = list(kinds)
+        rows = c.execute(
+            "SELECT id FROM queue WHERE (status='queued'"
+            " OR (status='claimed' AND claimed_at < ?))" + kind_sql +
+            " ORDER BY id LIMIT ?",
+            [cutoff, *kind_args, n],
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        if ids:
+            q = ",".join("?" * len(ids))
+            c.execute(
+                f"UPDATE queue SET status='claimed', worker_id=?, claimed_at=?,"
+                f" attempts=attempts+1"
+                f" WHERE id IN ({q}) AND (status='queued'"
+                f" OR (status='claimed' AND claimed_at < ?))",
+                [worker_id, now, *ids, cutoff],
+            )
+            for r in c.execute(
+                f"SELECT id,item_path,item_kind,item_ref,attempts,worker_id,claimed_at"
+                f" FROM queue WHERE id IN ({q}) AND status='claimed' AND worker_id=?"
+                f" AND claimed_at=? ORDER BY id",
+                [*ids, worker_id, now],
+            ):
+                out.append(dict(r))
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass          # sqlite already unwound it
+        raise
     return out
 
 
-def _retry(fn, attempts: int = 5):
-    """Run fn() retrying transient SQLite 'database is locked' errors."""
-    import sqlite3 as _s
-    for i in range(attempts):
+def mark_queue_done_and_ingested(
+    job_id: int,
+    lines: Iterable[str] = (),
+    source: Optional[str] = None,
+    db: Optional[sqlite3.Connection] = None,
+) -> Dict[str, int]:
+    """Insert the combos AND flip the queue row, in ONE transaction.
+
+    Either the lines are in the DB and the job is done, or neither happened.
+    """
+    c = db or conn()
+    now = time.time()
+    lines = [l.strip() for l in lines if l and l.strip()]
+    rows = []
+    for line in lines:
+        if len(line) > 4096:
+            continue
+        url, user, pw = parse_ulp(line)
+        rows.append((line, url, user, pw, source, now))
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        before = c.total_changes
+        if rows:
+            c.executemany(
+                "INSERT OR IGNORE INTO combos(line,url,username,password,source,added_at)"
+                " VALUES(?,?,?,?,?,?)",
+                rows,
+            )
+        inserted = c.total_changes - before
+        cur = c.execute(
+            "UPDATE queue SET status='done', done_at=?, worker_id=NULL, claimed_at=NULL"
+            " WHERE id=? AND status='claimed'",
+            (now, job_id),
+        )
+        flipped = cur.rowcount
+        c.execute("COMMIT")
+    except Exception:
         try:
-            return fn()
-        except _s.OperationalError as exc:
-            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
-                raise
-            time.sleep(0.4 * (i + 1))
-    return fn()
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass          # sqlite already unwound it
+        raise
+    return {"inserted": inserted, "flipped": flipped, "seen": len(rows)}
 
 
-def is_ingested(unique_id: str, db_path: str = COMBO_DB) -> bool:
-    """True if a Telegram file (by unique id) was already downloaded/inserted."""
-    if not unique_id:
-        return False
-    con = connect(db_path)
+def mark_queue_failed(
+    job_id: int, note: str = "", db: Optional[sqlite3.Connection] = None
+) -> int:
+    c = db or conn()
+    cur = c.execute(
+        "UPDATE queue SET status='failed', note=?, done_at=?, worker_id=NULL, claimed_at=NULL"
+        " WHERE id=?",
+        (note[:500], time.time(), job_id),
+    )
+    return cur.rowcount
+
+
+def mark_queue_requeued(
+    job_id: int, note: str = "", max_attempts: int = 3,
+    db: Optional[sqlite3.Connection] = None,
+) -> str:
+    """Put a row back in the queue for the slow path, or fail it out.
+
+    Used by the forward fast path: if a file cannot be forwarded, the download
+    worker should get a shot at it. After `max_attempts` it stops bouncing and
+    is marked failed so a permanently broken row cannot ping-pong forever.
+    """
+    c = db or conn()
+    row = c.execute("SELECT attempts FROM queue WHERE id=?", (job_id,)).fetchone()
+    attempts = int(row[0] if row else 0)
+    if attempts >= max_attempts:
+        mark_queue_failed(job_id, f"{note} (after {attempts} attempts)", db=c)
+        return "failed"
+    c.execute(
+        "UPDATE queue SET status='queued', note=?, worker_id=NULL, claimed_at=NULL"
+        " WHERE id=?",
+        (note[:500], job_id),
+    )
+    return "queued"
+
+
+def queue_stats(db: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    c = db or conn()
+    out: Dict[str, Any] = {}
+    for row in c.execute("SELECT status, COUNT(*) n FROM queue GROUP BY status"):
+        out[row["status"]] = int(row["n"])
+    for k in ("queued", "claimed", "done", "failed"):
+        out.setdefault(k, 0)
+    out["total"] = sum(out[k] for k in ("queued", "claimed", "done", "failed"))
+    out["stale"] = int(
+        c.execute(
+            "SELECT COUNT(*) FROM queue WHERE status='claimed' AND claimed_at < ?",
+            (time.time() - STALE_CLAIM_SECONDS,),
+        ).fetchone()[0]
+    )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# check cache
+# --------------------------------------------------------------------------- #
+
+def cache_key(kind: str, value: str) -> str:
+    return hashlib.sha256(f"{kind}:{value}".encode("utf-8", "ignore")).hexdigest()
+
+
+def value_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "ignore")).hexdigest()
+
+
+_CACHE_COLUMNS = ("type", "status", "detail", "checked_at", "expires_at")
+_CACHE_CHUNK = 400          # keep every IN (...) well under SQLite's param limit
+CLOCK_SKEW = 300.0          # a row stamped further in the future than this is junk
+
+
+def check_cache_get(
+    kind: str, value: str, now: Optional[float] = None, db: Optional[sqlite3.Connection] = None
+) -> Optional[Dict[str, Any]]:
+    """Only returns live (unexpired) entries."""
+    hit = check_cache_get_many([(kind, value)], now=now, db=db)
+    return hit.get(cache_key(kind, value))
+
+
+def check_cache_get_many(
+    pairs: Iterable[Tuple[str, str]],
+    now: Optional[float] = None,
+    db: Optional[sqlite3.Connection] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """{cache_key: row} for the live entries among `pairs`.
+
+    Chunked IN (...) instead of one round-trip per key: a 200k-line run was
+    spending minutes in per-row queries.
+    """
+    c = db or conn()
+    now = time.time() if now is None else now
+    newest = now + CLOCK_SKEW
+    keys = [cache_key(k, v) for k, v in pairs]
+    out: Dict[str, Dict[str, Any]] = {}
+    for i in range(0, len(keys), _CACHE_CHUNK):
+        chunk = keys[i:i + _CACHE_CHUNK]
+        q = ",".join("?" * len(chunk))
+        for row in c.execute(
+            "SELECT key,type,status,detail,checked_at,expires_at FROM check_results"
+            f" WHERE key IN ({q})",
+            chunk,
+        ):
+            # expired, or stamped in the future (clock moved backwards) -> unusable
+            if row["expires_at"] <= now or row["checked_at"] > newest:
+                continue
+            out[row["key"]] = {col: row[col] for col in _CACHE_COLUMNS}
+    return out
+
+
+def check_cache_store(
+    kind: str,
+    value: str,
+    status: str,
+    detail: str = "",
+    ttl: float = CHECK_CACHE_TTL,
+    db: Optional[sqlite3.Connection] = None,
+) -> None:
+    check_cache_store_many([(kind, value, status, detail)], ttl=ttl, db=db)
+
+
+def check_cache_store_many(
+    rows: Iterable[Tuple[str, str, str, str]],
+    ttl: float = CHECK_CACHE_TTL,
+    db: Optional[sqlite3.Connection] = None,
+    now: Optional[float] = None,
+) -> int:
+    """Upsert (kind, value, status, detail) rows in one transaction."""
+    c = db or conn()
+    now = time.time() if now is None else now
+    prepared = [
+        (cache_key(kind, value), kind, value_hash(value), status, (detail or "")[:200],
+         now, now + ttl)
+        for kind, value, status, detail in rows
+    ]
+    if not prepared:
+        return 0
+    c.execute("BEGIN IMMEDIATE")
     try:
-        row = _retry(lambda: con.execute(
-            "SELECT 1 FROM ingested WHERE unique_id = ?", (unique_id,)).fetchone())
-        return row is not None
-    finally:
-        con.close()
+        c.executemany(
+            "INSERT INTO check_results(key,type,value_hash,status,detail,checked_at,expires_at)"
+            " VALUES(?,?,?,?,?,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET status=excluded.status,detail=excluded.detail,"
+            " checked_at=excluded.checked_at, expires_at=excluded.expires_at",
+            prepared,
+        )
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass          # sqlite already unwound it
+        raise
+    return len(prepared)
 
 
-def mark_ingested(unique_id: str, name: str, size: int,
-                  db_path: str = COMBO_DB) -> None:
-    if not unique_id:
-        return
-    con = connect(db_path)
-    try:
-        _retry(lambda: con.execute(
-            "INSERT OR IGNORE INTO ingested (unique_id, name, size, ingested_at) "
-            "VALUES (?,?,?,?)", (unique_id, name or "", int(size or 0), time.time())))
-        _retry(con.commit)
-    finally:
-        con.close()
-
-
-def ingested_count(db_path: str = COMBO_DB) -> int:
-    con = connect(db_path)
-    try:
-        return _retry(lambda: con.execute(
-            "SELECT COUNT(*) FROM ingested").fetchone()[0])
-    finally:
-        con.close()
-
-
-def count(db_path: str = COMBO_DB) -> int:
-    con = connect(db_path)
-    try:
-        return con.execute("SELECT COUNT(*) FROM combos").fetchone()[0]
-    finally:
-        con.close()
-
-
-def insert_files(files, db_path: str = COMBO_DB, tag: str = "", progress=None):
-    """Stream every txt file through combo.iter_all_from_file and insert
-    deduped rows. Returns dict{files, lines, added, total}."""
-    con = connect(db_path)
-    con.execute("PRAGMA synchronous=OFF")
-    try:
-        lines = added = 0
-        batch: list[tuple] = []
-
-        def flush(b):
-            nonlocal added
-            _retry(lambda: con.executemany(
-                """INSERT INTO combos (k, v, src, added) VALUES (?,?,?,?)
-                   ON CONFLICT(k) DO UPDATE SET
-                   n = combos.n + 1""", b))
-            # Commit per batch: short write locks let other writers (drainer,
-            # receiver bot, /combo reads) interleave instead of starving.
-            _retry(con.commit)
-            added += len(b)
-
-        for path in files:
-            try:
-                for item in combo.iter_all_from_file(str(path), full_line=False):
-                    lines += 1
-                    batch.append((item.lower(), item, tag or os.path.basename(path),
-                                  time.time()))
-                    if len(batch) >= 5000:
-                        flush(batch)
-                        batch = []
-            except Exception as exc:
-                # Lock contention must NOT be swallowed: caller must not mark
-                # the file ingested/done when its combos were not stored.
-                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                    raise
-                print(f"[db] {path} failed: {exc}", file=sys.stderr)
-        if batch:
-            flush(batch)
-        _retry(con.commit)
-    finally:
-        con.close()
-    total = count(db_path)
-    return {"files": len(files), "lines": lines, "added": added, "total": total}
-
-
-def _search_sql() -> str:
-    return ("SELECT v FROM combos WHERE v LIKE ? ESCAPE '\\' "
-            "ORDER BY rowid DESC LIMIT ?")
-
-
-def search(keyword: str, db_path: str | None = COMBO_DB, limit: int = 5000,
-           mode: str = "combo"):
-    """Case-insensitive substring search over the DB, then format."""
-    if not db_path:
-        db_path = COMBO_DB
-    con = connect(db_path)
-    try:
-        kw = (keyword or "").strip().lower()
-        if not kw:
-            rows = [r[0] for r in con.execute(
-                "SELECT v FROM combos ORDER BY rowid DESC LIMIT ?", (limit,))]
-        else:
-            rows = [r[0] for r in con.execute(
-                "SELECT v FROM combos WHERE v LIKE ? ESCAPE '\\' "
-                "ORDER BY rowid DESC LIMIT ?",
-                (f"%{kw}%", limit))]
-    finally:
-        con.close()
-    if mode and mode not in ("combo", "full", "ulp"):
-        rows = combo.extract_combos_formatted(rows, "", mode)
-    return rows
-
-
-# ── pattern extractors ────────────────────────────────────────────────────────
-
-# Discord token formats:
-#   mfa.<base64>.<base64>  (MFA tokens)
-#   <64 hex or 24-26 base64-ish chars>.<16+ chars>.<24+ chars>  (bot/user tokens)
-_DISCORD_TOKEN = re.compile(
-    r"(?:mfa\.[A-Za-z0-9_\-]{40,}\.[A-Za-z0-9_\-]{15,}"
-    r"|[A-Za-z0-9_\-]{24}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{25,})")
-
-# Generic "token" after a label, e.g. token=..., token: ...
-_TOKEN_LABEL = re.compile(
-    r"(?i)(?:discord[_-]?token|auth[_-]?token|access[_-]?token|session[_-]?token|"
-    r"client[_-]?secret|refresh[_-]?token|bearer)\s*[=:]\s*[\"']?([A-Za-z0-9._\-]{20,})[\"']?")
-
-_KEYS = {
-    "openai": re.compile(
-        r"\bsk-(?:proj|admin|live|test)?[-]?[A-Za-z0-9]{20,}\b", re.I),
-    "openai_org": re.compile(
-        r"\borg-[A-Za-z0-9]{20,}\b", re.I),
-    "anthropic": re.compile(
-        r"\bsk-ant-[A-Za-z0-9\-_]{20,}\b", re.I),
-    "google_gemini": re.compile(
-        r"\bAIza[0-9A-Za-z\-_]{20,}\b"),
-    "google_maps": re.compile(
-        r"\bAIzaSy[0-9A-Za-z\-_]{33}\b"),
-    "openrouter": re.compile(
-        r"\bsk-or-v1-[0-9A-Za-z\-_]{20,}\b", re.I),
-    "perplexity": re.compile(
-        r"\bpplx-[0-9A-Za-z\-_]{20,}\b", re.I),
-    "grok/xai": re.compile(
-        r"\bxai-[0-9A-Za-z\-_]{20,}\b", re.I),
-    "deepseek": re.compile(
-        r"\bsk-[0-9a-f]{32}\b", re.I),
-    "cohere": re.compile(
-        r"(?i)(?:cohere)(?:api[_-]?key)?[\s:=]*([A-Za-z0-9]{40})"),
-    "huggingface": re.compile(
-        r"\bhf_[A-Za-z0-9]{20,}\b"),
-    "replicate": re.compile(
-        r"\br8_[A-Za-z0-9]{20,}\b", re.I),
-    "elevenlabs": re.compile(
-        r"\b[0-9a-f]{32}\b", re.I),
-    "github": re.compile(
-        r"\bghp_[0-9A-Za-z]{30,}\b"),
-    "github_oauth": re.compile(
-        r"\bgho_[0-9A-Za-z]{30,}\b"),
-    "github_app": re.compile(
-        r"\bghu_[0-9A-Za-z]{30,}\b"),
-    "gitlab": re.compile(
-        r"\bglpat-[0-9A-Za-z\-_]{20,}\b"),
-    "aws": re.compile(
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    "azure": re.compile(
-        r"(?i)azure[_-]?(?:key|token|secret)[\s:=]*([0-9a-f]{32})"),
-    "digitalocean": re.compile(
-        r"\bdop_v1_[0-9a-f]{64}\b"),
-    "stripe": re.compile(
-        r"\bsk_live_[0-9A-Za-z]{20,}\b", re.I),
-    "stripe_test": re.compile(
-        r"\bsk_test_[0-9A-Za-z]{20,}\b", re.I),
-    "paypal": re.compile(
-        r"(?i)paypal[\s:=]*([A-Z0-9]{16,})"),
-    "shopify": re.compile(
-        r"\bshp[at]_[0-9a-f]{32}\b"),
-    "square": re.compile(
-        r"\bsq0atp_[0-9A-Za-z\-_]{20,}\b", re.I),
-    "braintree": re.compile(
-        r"(?i)braintree[_-]?(?:token|key)[\s:=]*([0-9a-f]{32})"),
-    "slack": re.compile(
-        r"\bxox[baprs]-[0-9A-Za-z\-]{20,}\b", re.I),
-    "discord_token": _DISCORD_TOKEN,
-    "discord_webhook": re.compile(
-        r"https://discord(?:app)?\.com/api/webhooks/\d{15,20}/[A-Za-z0-9_\-]{60,}", re.I),
-    "telegram_bot": re.compile(
-        r"\b\d{6,10}:[A-Za-z0-9_-]{30,}\b"),
-    "twitter_api": re.compile(
-        r"(?i)(?:twitter|bearer)[_-]?token[\s:=]*([A-Za-z0-9\-_%]{20,})"),
-    "twilio": re.compile(
-        r"\bSK[0-9a-f]{32}\b", re.I),
-    "sendgrid": re.compile(
-        r"\bSG\.[A-Za-z0-9_\-]{20,}\.[A-Za-z0-9_\-]{20,}\b"),
-    "mailgun": re.compile(
-        r"(?i)key-[0-9a-f]{32}"),
-    "smtp_password": re.compile(
-        r"(?i)(?:smtp|mail)[_-]?password[\s:=]*([^@\s]{8,})"),
-    "twitch": re.compile(
-        r"(?i)twitch[\s:=]*([A-Za-z0-9]{30})"),
-    "nft/polygon": re.compile(
-        r"\b0x[a-fA-F0-9]{64}\b"),
-    "eth_wallet": re.compile(
-        r"\b0x[a-fA-F0-9]{40}\b"),
-    "btc_wallet": re.compile(
-        r"\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b"),
-    "sol_wallet": re.compile(
-        r"\b[2-9A-HJ-NP-Za-km-z]{32,44}\b"),
-    "jwt": re.compile(
-        r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
-    "discord_webhook_url": re.compile(
-        r"https://discord(?:app)?\.com/api/webhooks/\d{15,20}/[A-Za-z0-9_\-]{50,}", re.I),
-    "generic_key": re.compile(
-        r"(?i)(?:api[_-]?key|apikey|access[_-]?token|secret[_-]?key|"
-        r"bearer[= ]|x[_-]?api[_-]?key)\s*[=:]\s*[\"']?([0-9A-Za-z\-_.]{16,})[\"']?"),
-}
-
-_SERVICES = {
-    "rdp":   (3389, re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})\s*[:\s]\s*3389\b", re.I)),
-    "ssh":   (22,   re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})\s*[:\s]\s*22\b", re.I)),
-    "vnc":   (5900, re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})\s*[:\s]\s*5900\b", re.I)),
-    "rdp_alt": (3389, re.compile(r"(rdp)[^\d]{0,6}(\d{1,3}(?:\.\d{1,3}){3}):?(\d{2,5})", re.I)),
-    "proxy_http": (8080, re.compile(
-        r"(\d{1,3}(?:\.\d{1,3}){3})\s*[:@]\s*(?:80|8080|8081|3128|8888|10000)\b", re.I)),
-    "proxy_socks": (1080, re.compile(
-        r"(\d{1,3}(?:\.\d{1,3}){3})\s*[:@]\s*(?:1080|9050|4145|9150)\b", re.I)),
-}
-
-_IP_PORT = re.compile(
-    r"(\d{1,3}(?:\.\d{1,3}){3})\s*[:@\s]\s*(\d{1,5})\b")
-
-
-def _looks_ip(ip: str) -> bool:
-    parts = ip.split(".")
-    return len(parts) == 4 and all(0 <= int(p) <= 255 for p in parts)
-
-
-def extract_api_keys(lines, limit: int = 5000):
-    """Extract API keys from raw lines (from any chat txt or the DB)."""
-    out: dict[str, set] = {k: set() for k in _KEYS}
-    for raw in lines:
-        line = raw.rstrip("\r\n")
-        for kind, rx in _KEYS.items():
-            for m in rx.finditer(line):
-                # Prefer an explicit capture group (the actual key/token value).
-                val = (m.group(1) if m.lastindex else m.group(0)).strip("'\"")
-                if not val:
-                    continue
-                if len(val) < 8:
-                    continue
-                out[kind].add(val)
-    flat: list[str] = []
-    for kind in _KEYS:
-        vals = sorted(out[kind])
-        if vals:
-            flat.append(f"# {kind}: {len(vals)}")
-            flat.extend(vals)
-    return flat[:limit]
-
-
-def extract_key_type(lines, kind: str, limit: int = 5000):
-    """Extract only one key type (kind in _KEYS). Returns list of values."""
-    rx = _KEYS.get((kind or "").strip())
-    if rx is None:
-        return []
-    vals: set[str] = set()
-    for raw in lines:
-        for m in rx.finditer(raw):
-            val = (m.group(1) if m.lastindex else m.group(0)).strip("'\"")
-            if len(val) >= 8:
-                vals.add(val)
-    return sorted(vals)[:limit]
-
-
-def key_categories() -> dict[str, str]:
-    """Return {machine_name: friendly_label} for the /keys menu."""
-    return {
-        "openai": "OpenAI (sk-proj…)",
-        "anthropic": "Anthropic (sk-ant…)",
-        "google_gemini": "Google Gemini / GCP",
-        "openrouter": "OpenRouter (sk-or-v1…)",
-        "perplexity": "Perplexity (pplx…)",
-        "grok/xai": "xAI / Grok",
-        "deepseek": "DeepSeek",
-        "cohere": "Cohere",
-        "huggingface": "HuggingFace (hf_…)",
-        "replicate": "Replicate (r8_…)",
-        "elevenlabs": "ElevenLabs",
-        "github": "GitHub (ghp_…)",
-        "gitlab": "GitLab (glpat-)",
-        "aws": "AWS (AKIA…)",
-        "azure": "Azure",
-        "digitalocean": "DigitalOcean (dop_v1_)",
-        "stripe": "Stripe live (sk_live_)",
-        "paypal": "PayPal",
-        "shopify": "Shopify (shpat_)",
-        "square": "Square (sq0atp_)",
-        "slack": "Slack (xox…)",
-        "discord_token": "Discord Tokens",
-        "discord_webhook": "Discord Webhooks",
-        "telegram_bot": "Telegram Bot Tokens",
-        "twilio": "Twilio (SK…)",
-        "sendgrid": "SendGrid (SG.)",
-        "mailgun": "Mailgun (key-)",
-        "twitch": "Twitch",
-        "nft/polygon": "Polygon Keys (0x…64)",
-        "eth_wallet": "Ethereum Wallets (0x…40)",
-        "btc_wallet": "Bitcoin Wallets",
-        "sol_wallet": "Solana Wallets",
-        "jwt": "JWT Tokens",
-        "generic_key": "Generic API Keys",
+def check_cache_stats(db: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    c = db or conn()
+    now = time.time()
+    per_type = {
+        row["type"]: {"valid": 0, "invalid": 0, "unknown": 0}
+        for row in c.execute("SELECT DISTINCT type FROM check_results")
     }
+    for row in c.execute(
+        "SELECT type,status,COUNT(*) n FROM check_results WHERE expires_at > ?"
+        " GROUP BY type,status",
+        (now,),
+    ):
+        per_type.setdefault(row["type"], {"valid": 0, "invalid": 0, "unknown": 0})
+        per_type[row["type"]][row["status"]] = int(row["n"])
+    live = int(c.execute("SELECT COUNT(*) FROM check_results WHERE expires_at > ?", (now,)).fetchone()[0])
+    return {"live": live, "per_type": per_type}
 
 
-def extract_ip_ports(lines, limit: int = 5000):
-    """Extract IP:port with the known service ports (rdp/ssh/vnc/proxy)."""
-    hits: list[tuple] = []
-    for raw in lines:
-        line = raw.rstrip("\r\n")
-        m = _IP_PORT.search(line)
-        if not m:
+# --------------------------------------------------------------------------- #
+# 36-type key extractor
+# --------------------------------------------------------------------------- #
+#
+# Order is load-bearing: specific patterns first, `generic_key` dead last.
+# `ctx` means the pattern is too loose to trust by itself and only counts when
+# the surrounding line names the provider.
+
+class KeySig(tuple):
+    __slots__ = ()
+
+    def __new__(cls, name: str, pattern: str, ctx: Tuple[str, ...] = ()) -> "KeySig":
+        return tuple.__new__(cls, (name, re.compile(pattern), ctx))
+
+    @property
+    def name(self) -> str:
+        return self[0]
+
+    @property
+    def rx(self) -> "re.Pattern[str]":
+        return self[1]
+
+    @property
+    def ctx(self) -> Tuple[str, ...]:
+        return self[2]
+
+
+_KEYS: Tuple[KeySig, ...] = (
+    # ---- AI / model providers ------------------------------------------- #
+    KeySig("anthropic", r"sk-ant-(?:api\d\d-)?[A-Za-z0-9_\-]{24,}"),
+    KeySig("openrouter", r"sk-or-v1-[A-Za-z0-9]{16,}"),
+    KeySig("deepseek", r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]{32}(?![A-Za-z0-9])"),
+    KeySig(
+        "openai",
+        r"(?<![A-Za-z0-9])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{20,}"
+        r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9]{48}(?![A-Za-z0-9])",
+    ),
+    KeySig("groq", r"gsk_[A-Za-z0-9]{40,}"),
+    KeySig("huggingface", r"hf_[A-Za-z0-9]{30,}"),
+    KeySig("replicate", r"r8_[A-Za-z0-9]{30,}"),
+    KeySig("mistral", r"(?<![A-Za-z0-9])[A-Za-z0-9]{32}(?![A-Za-z0-9])", ("mistral",)),
+    KeySig("cohere", r"(?<![A-Za-z0-9])[A-Za-z0-9]{40}(?![A-Za-z0-9])", ("cohere",)),
+    KeySig("postmark", r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+           ("postmark", "pm-server")),
+    # ---- dev / cloud ----------------------------------------------------- #
+    KeySig("notion", r"secret_[A-Za-z0-9]{43}|ntn_[A-Za-z0-9]{40,}"),
+    KeySig("github", r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}"),
+    KeySig("gitlab", r"glpat-[A-Za-z0-9_\-]{20,}"),
+    KeySig("slack_token", r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
+    KeySig("discord_bot",
+           r"mfa\.[A-Za-z0-9_\-]{80,}"
+           r"|(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{23,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,40}"),
+    KeySig("telegram_bot", r"(?<!\d)\d{8,10}:AA[A-Za-z0-9_\-]{33}"),
+    # ---- mail ------------------------------------------------------------ #
+    KeySig("sendgrid", r"SG\.[A-Za-z0-9_\-]{16,32}\.[A-Za-z0-9_\-]{32,64}"),
+    KeySig("mailgun", r"(?<![A-Za-z0-9])key-[A-Za-z0-9]{32}(?![A-Za-z0-9])"),
+    # ---- payments / commerce -------------------------------------------- #
+    KeySig("stripe", r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
+    KeySig("vercel", r"(?<![A-Za-z0-9])vercel_[A-Za-z0-9]{20,}"),
+    KeySig("digitalocean", r"do[oprsu]_v1_[a-f0-9]{64}"),
+    # ---- google ---------------------------------------------------------- #
+    KeySig("gemini", r"AIza[0-9A-Za-z_\-]{35}", ("gemini", "generativelanguage", "makersuite")),
+    KeySig("google_maps", r"AIza[0-9A-Za-z_\-]{35}"),
+    # ---- crypto (structural only -- never sent anywhere) ----------------- #
+    KeySig("evm_private_key", r"(?<![0-9a-fA-F])0x[0-9a-fA-F]{64}(?![0-9a-fA-F])"),
+    KeySig("eth_address", r"(?<![0-9a-fA-Fx])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])"),
+    KeySig("tron_wallet", r"(?<![1-9A-HJ-NP-Za-km-z])T[1-9A-HJ-NP-Za-km-z]{33}(?![1-9A-HJ-NP-Za-km-z])"),
+    KeySig("bitcoin_wallet",
+           r"(?:bc1[a-z0-9]{25,39}|[13][1-9A-HJ-NP-Za-km-z]{25,34})"),
+    KeySig(
+        "solana_wallet",
+        r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{43,44}(?![1-9A-HJ-NP-Za-km-z])",
+        ("sol", "solana", "phantom"),
+    ),
+    # ---- creds / opaque -------------------------------------------------- #
+    KeySig("aws_access_key", r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    KeySig("jwt", r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
+    KeySig("ssh_private_key", r"-----BEGIN (?:OPENSSH|RSA|EC|DSA|PGP) PRIVATE KEY-----"),
+    KeySig("braintree", r"(?<![A-Za-z0-9])[0-9a-f]{32}(?![0-9a-f])", ("braintree",)),
+    # ---- webhooks: recorded, never pinged -------------------------------- #
+    KeySig("slack_webhook", r"https://hooks\.slack\.com/services/[A-Za-z0-9/_\-]{20,}"),
+    KeySig("discord_webhook",
+           r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{10,}/[A-Za-z0-9_\-]{20,}"),
+    # ---- last: contextual, then generic ---------------------------------- #
+    KeySig("smtp_password", r"(?:smtp|imap|pop3|mail)[^\s|]{0,40}:[^\s|]{2,64}:[^\s|]{2,64}"),
+    KeySig("generic_key",
+           r"(?<![A-Za-z0-9])(?=[A-Za-z0-9_\-]{32,64}(?![A-Za-z0-9_\-]))"
+           r"(?=[A-Za-z0-9_\-]*[0-9])(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{32,64}"),
+)
+
+KEY_TYPES: Tuple[str, ...] = tuple(k.name for k in _KEYS)
+
+_KEY_INDEX: Dict[str, KeySig] = {k.name: k for k in _KEYS}
+
+
+def key_categories() -> List[str]:
+    """All 36 categories, in classifier priority order."""
+    return list(KEY_TYPES)
+
+
+def extract_key_type(value: str, context: str = "") -> Optional[str]:
+    """Single value -> type name, or None.  `context` = the whole source line."""
+    if not value:
+        return None
+    value = value.strip()
+    ctx = (context or "").lower()
+    for sig in _KEYS:
+        if sig.ctx and not any(tok in ctx for tok in sig.ctx):
             continue
-        ip, port = m.group(1), m.group(2)
-        if not _looks_ip(ip) or not (1 <= int(port) <= 65535):
+        if sig.rx.fullmatch(value) or sig.rx.fullmatch(value.strip("'\"")):
+            return sig.name
+    for sig in _KEYS:
+        if sig.ctx and not any(tok in ctx for tok in sig.ctx):
             continue
-        p = int(port)
-        if p == 3389:
-            label = "rdp"
-        elif p == 22:
-            label = "ssh"
-        elif p in (5900, 5901):
-            label = "vnc"
-        elif p in (1080, 9050, 4145, 9150):
-            label = "socks"
-        elif p in (80, 443, 8080, 8081, 3128, 8888, 10000):
-            label = "http"
-        else:
-            label = "proxy"
-        key = (ip, p)
-        if any(h[0] == ip and h[1] == p for h in hits):
+        if sig.rx.search(value):
+            return sig.name
+    return None
+
+
+def all_keys(text: str) -> List[Tuple[str, str]]:
+    """(type, value) for every key found in a blob, longest-first, no dupes."""
+    found: List[Tuple[str, str]] = []
+    seen = set()
+    lines = text.splitlines() or [text]
+    for line in lines:
+        low = line.lower()
+        for sig in _KEYS:
+            if sig.ctx and not any(tok in low for tok in sig.ctx):
+                continue
+            for m in sig.rx.finditer(line):
+                val = m.group(0)
+                if val in seen:
+                    continue
+                seen.add(val)
+                found.append((sig.name, val))
+    return found
+
+
+def keys_by_type(text: str) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for kind, val in all_keys(text):
+        bucket = out.setdefault(kind, [])
+        if val not in bucket:
+            bucket.append(val)
+    return out
+
+
+IP_PORT_RE = re.compile(
+    r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})(?![\d.])"
+)
+IP_PORT_PORTS = {3389: "rdp", 22: "ssh", 5900: "vnc", 1080: "socks", 3128: "proxy", 8080: "http"}
+
+
+def extract_ip_ports(text: str, ports: Optional[Sequence[int]] = None) -> List[str]:
+    """ip:port rows, optionally filtered to `ports` (e.g. (3389, 22, 5900))."""
+    want = set(ports) if ports else None
+    out: List[str] = []
+    seen = set()
+    for m in IP_PORT_RE.finditer(text or ""):
+        ip, port = m.group(1), int(m.group(2))
+        if not 0 < port < 65536:
             continue
-        hits.append((ip, p, label))
-        if len(hits) >= limit:
-            break
-    return [f"{ip}:{p} [{label}]" for ip, p, label in hits]
-
-
-# ── stats ─────────────────────────────────────────────────────────────────────
-
-_STATS_CACHE: dict = {}
-_SRC_CACHE: dict = {}
-
-
-def stats(db_path: str = COMBO_DB, refresh: bool = False) -> dict:
-    """Instant dashboard stats: counts cached 2 min, per-source breakdown
-    (the expensive GROUP BY over ~30M rows) cached 15 min, one scan."""
-    import time as _t
-    now = _t.time()
-    con = connect(db_path)
-    try:
-        c = _STATS_CACHE.get(db_path)
-        if c and not refresh and now - c["ts"] < 120:
-            counts = c["data"]
-        else:
-            counts = {
-                "total": con.execute("SELECT COUNT(*) FROM combos").fetchone()[0],
-                "ingested": con.execute(
-                    "SELECT COUNT(*) FROM ingested").fetchone()[0],
-                "added_today": con.execute(
-                    "SELECT COUNT(*) FROM combos WHERE added >= ?",
-                    (time.time() - 86400,)).fetchone()[0],
-            }
-            _STATS_CACHE[db_path] = {"ts": now, "data": counts}
-        s = _SRC_CACHE.get(db_path)
-        if s and not refresh and now - s["ts"] < 900:
-            by_src, top_source = s["data"]
-        else:
-            rows = con.execute(
-                "SELECT src, COUNT(*) FROM combos GROUP BY src "
-                "ORDER BY 2 DESC LIMIT 12").fetchall()
-            by_src = dict(rows)
-            top_source = rows[0][0] if rows else ""
-            _SRC_CACHE[db_path] = {"ts": now, "data": (by_src, top_source)}
-    finally:
-        con.close()
-    return {
-        **counts,
-        "sources": by_src,
-        "by_source": by_src,
-        "top_source": top_source,
-    }
-
-
-# ── CLI ───────────────────────────────────────────────────────────────────────
-
-def main() -> None:
-    p = argparse.ArgumentParser(description="ULP combo database + extractors")
-    p.add_argument("cmd", choices=["stats", "insert", "search", "apikeys", "ipports"])
-    p.add_argument("args", nargs="*", help="files or keyword")
-    p.add_argument("--db", default=COMBO_DB)
-    p.add_argument("--tag", default="")
-    p.add_argument("--limit", type=int, default=5000)
-    p.add_argument("--mode", default="combo",
-                   help="combo|mail_pass|user_pass|phone_pass|id_pass|full|all")
-    a = p.parse_args()
-
-    if a.cmd == "stats":
-        s = stats(a.db)
-        print(f"total unique: {s['total']:,}")
-        for src, n in s["sources"].items():
-            print(f"  {src}: {n:,}")
-
-    elif a.cmd == "insert":
-        if not a.args:
-            print("usage: db_dump.py insert file.txt [file2.txt ...]"); return
-        r = insert_files(a.args, a.db, a.tag)
-        print(f"files: {r['files']}  lines: {r['lines']:,}  "
-              f"added: {r['added']:,}  db total: {r['total']:,}")
-
-    elif a.cmd == "search":
-        kw = " ".join(a.args)
-        rows = search(kw, a.db, a.limit, a.mode)
-        print(f"{len(rows):,} result(s) for {kw!r}")
-        for r in rows:
-            print(r)
-
-    elif a.cmd == "apikeys":
-        rows = search("", a.db, 200_000, "combo")
-        flat = extract_api_keys(rows, a.limit)
-        print(f"{len(flat):,} api key(s)")
-        for r in flat:
-            print(r)
-
-    elif a.cmd == "ipports":
-        rows = search("", a.db, 200_000, "combo")
-        flat = extract_ip_ports(rows, a.limit)
-        print(f"{len(flat):,} ip:port(s)")
-        for r in flat:
-            print(r)
-
-
-if __name__ == "__main__":
-    main()
+        if not all(0 <= int(o) <= 255 for o in ip.split(".")):
+            continue
+        if want and port not in want:
+            continue
+        row = f"{ip}:{port}"
+        if row not in seen:
+            seen.add(row)
+            out.append(row)
+    return out

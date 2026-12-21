@@ -1,25 +1,51 @@
 services:
-  - type: cron
-    name: ulp-dump
+  - type: worker
+    name: ulp-bot
     runtime: docker
-    plan: starter
+    plan: 12c-96g
     region: frankfurt
-    schedule: "0 */6 * * *"
     dockerfilePath: ./Dockerfile
-    dockerCommand: >-
-      python -u ulp_dump.py all --chat me --limit 500 --max-file-mb 20
-      --max-total-mb 60 --out /tmp/ulp_dump --send-to me
+    dockerCommand: python -u bot.py
     autoDeploy: true
     envVars:
+      # secrets -- enter in the dashboard, never in the repo
+      - key: BOT_TOKEN
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: USER_SESSION
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: FORWARD_BOT_USERNAME
+        sync: false
+      - key: LTC_ADDRESS
+        sync: false
+      - key: BLOCKCYPHER_TOKEN
+        sync: false
+      # dashboard already carries these (legacy names, values unchanged)
       - key: TELEGRAM_API_ID
         sync: false
       - key: TELEGRAM_API_HASH
         sync: false
       - key: TELEGRAM_USER_SESSION
         sync: false
-      - key: RENDER_API_KEY
+      - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: RENDER_SERVICE_NAME
-        sync: false
-      - key: RENDER_SERVICE_ID
-        sync: false
+      # paths pinned to the persistent disk
+      - key: COMBO_DB_PATH
+        value: /data/combo_db.sqlite
+      - key: KEYS_DB_PATH
+        value: /data/keys.db
+      - key: BOT_STATE_PATH
+        value: /data/bot_state.pkl
+      - key: MAX_EXTRACT_BYTES
+        value: "8589934592"
+      - key: INLINE_DRAIN
+        value: "1"
+    disk:
+      name: ulp-bot-data
+      mountPath: /data
+      sizeGB: 1000
