@@ -16,6 +16,7 @@ import sqlite3
 import string
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 KEYS_DB_PATH = os.environ.get("KEYS_DB_PATH", "./keys.db")
@@ -51,6 +52,11 @@ CREATE TABLE IF NOT EXISTS audit (
     target TEXT,
     meta   TEXT
 );
+
+CREATE TABLE IF NOT EXISTS migrations (
+    name    TEXT PRIMARY KEY,
+    done_at REAL NOT NULL
+);
 """
 
 PLAN_LABEL = {"free": "Free", "vip": "VIP", "vip_pro": "VIP Pro"}
@@ -63,8 +69,123 @@ def connect(path: Optional[str] = None) -> sqlite3.Connection:
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=NORMAL")
     c.execute("PRAGMA busy_timeout=60000")
+    _migrate_legacy_users(c)
     c.executescript(SCHEMA)
+    _copy_legacy_users(c)
     return c
+
+
+# --------------------------------------------------------------------------- #
+# legacy (v0) schema migration -- no data loss
+#
+# v0:  users(user_id TEXT PK, plan, expires_at TEXT ISO, authorised_at)
+#      + keys / free_usage / payments / orders / banned / settings
+# v1:  users(uid INTEGER PK, plan, expires_at REAL, banned, locked, ...)
+#      + licenses / audit / migrations
+#
+# connect() runs these on every startup; each is idempotent:
+#   1. _migrate_legacy_users  rename the v0 users table -> users_v0 (kept as a
+#                            permanent backup, never dropped -> no data loss)
+#   2. executescript(SCHEMA)  build v1 users/licenses/audit/migrations
+#   3. _copy_legacy_users     move users_v0 rows into v1 users (once, marked),
+#                            converting user_id TEXT -> uid INTEGER and
+#                            expires_at ISO -> REAL, preserving access
+# --------------------------------------------------------------------------- #
+
+def _table_cols(c: sqlite3.Connection, table: str) -> set:
+    try:
+        return {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.DatabaseError:
+        return set()
+
+
+def _migration_done(c: sqlite3.Connection, name: str) -> bool:
+    if not _table_cols(c, "migrations"):
+        return False
+    return c.execute(
+        "SELECT 1 FROM migrations WHERE name=?", (name,)
+    ).fetchone() is not None
+
+
+def _mark_migration(c: sqlite3.Connection, name: str) -> None:
+    c.execute(
+        "INSERT OR REPLACE INTO migrations(name, done_at) VALUES(?, ?)",
+        (name, time.time()),
+    )
+    try:
+        c.execute("COMMIT")
+    except sqlite3.OperationalError:
+        pass          # autocommit connection: the INSERT already committed
+
+
+def _iso_to_ts(value: Any) -> Optional[float]:
+    """Old keys.db stored expiry as an ISO-8601 string; new code wants REAL."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _migrate_legacy_users(c: sqlite3.Connection) -> None:
+    """Rename a v0-shaped users table out of the way (data stays in users_v0)."""
+    cols = _table_cols(c, "users")
+    if cols and "uid" not in cols and "user_id" in cols:
+        c.execute("ALTER TABLE users RENAME TO users_v0")
+
+
+def _copy_legacy_users(c: sqlite3.Connection) -> int:
+    """Move users_v0 rows into v1 users.  Runs once, guarded by a marker."""
+    if _migration_done(c, "v0_users"):
+        return 0
+    if not _table_cols(c, "users_v0"):
+        _mark_migration(c, "v0_users")
+        return 0
+    now = time.time()
+    far = now + 10 * 365 * 86400          # paid/lifetime users keep access
+    banned_ids = set()
+    if "user_id" in _table_cols(c, "banned"):
+        banned_ids = {str(r["user_id"]).strip()
+                      for r in c.execute("SELECT user_id FROM banned")}
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        n = 0
+        for r in c.execute("SELECT * FROM users_v0"):
+            raw = r["user_id"]
+            try:
+                uid = int(str(raw).strip())
+            except (ValueError, TypeError):
+                continue
+            plan = (r["plan"] if "plan" in r.keys() else None) or "free"
+            exp_iso = r["expires_at"] if "expires_at" in r.keys() else None
+            if exp_iso:
+                exp_ts = _iso_to_ts(exp_iso)
+            elif plan != "free":
+                exp_ts = far               # lifetime / paid with no expiry date
+            else:
+                exp_ts = None
+            auth_iso = r["authorised_at"] if "authorised_at" in r.keys() else None
+            created = _iso_to_ts(auth_iso) or now
+            banned = 1 if (str(raw).strip() in banned_ids or uid in banned_ids) else 0
+            c.execute(
+                "INSERT OR IGNORE INTO users(uid, plan, expires_at, banned, locked,"
+                " created_at, updated_at) VALUES(?, ?, ?, ?, 0, ?, ?)",
+                (uid, plan, exp_ts, banned, created, now),
+            )
+            n += 1
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass          # sqlite already unwound it
+        raise
+    _mark_migration(c, "v0_users")
+    return n
 
 
 _local = threading.local()

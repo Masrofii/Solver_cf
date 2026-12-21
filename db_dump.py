@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS check_results (
     expires_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_check_type ON check_results(type);
+
+CREATE TABLE IF NOT EXISTS migrations (
+    name    TEXT PRIMARY KEY,
+    done_at REAL NOT NULL
+);
 """
 
 _local = threading.local()
@@ -175,9 +180,148 @@ def reset(path: Optional[str] = None) -> None:
             pass
 
 
+# --------------------------------------------------------------------------- #
+# legacy (v0) schema migration -- no data loss
+#
+# v0:  combos(k, v, src, n, added) + ingested + dump_queue
+# v1:  combos(id, line UNIQUE, url, username, password, source, added_at)
+#
+# A production DB created by v0 must boot under v1.  Each step in init_db is
+# idempotent and fires only when the legacy shape is actually present:
+#   1. _migrate_legacy        rename the v0 combos table -> combos_v0 (kept as
+#                            a permanent backup, never dropped -> no data loss)
+#   2. _ensure_combo_cols     add any missing v1 columns in place, so SCHEMA's
+#                            CREATE INDEX ... ON combos(url) can never fail
+#   3. executescript(SCHEMA)  build the v1 tables + indexes (fresh combos table)
+#   4. _copy_legacy_combos    move combos_v0 rows into v1 combos (once, marked)
+#   5. _backfill_combo_fields  parse url/username/password out of each line
+# --------------------------------------------------------------------------- #
+
+def _table_cols(c: sqlite3.Connection, table: str) -> set:
+    try:
+        return {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.DatabaseError:
+        return set()
+
+
+def _migrate_legacy(c: sqlite3.Connection) -> None:
+    """Rename a v0-shaped combos table out of the way (v0 data stays in combos_v0)."""
+    cols = _table_cols(c, "combos")
+    if cols and "line" not in cols and ("k" in cols or "v" in cols):
+        # v0 owned an index of this name on combos(added); free it so SCHEMA
+        # can build the v1 index on combos(added_at).  v0 keeps idx_combos_v/_src.
+        c.execute("DROP INDEX IF EXISTS idx_combos_added")
+        c.execute("ALTER TABLE combos RENAME TO combos_v0")
+
+
+def _migration_done(c: sqlite3.Connection, name: str) -> bool:
+    """True once a named migration has run (recorded in the migrations table)."""
+    if not _table_cols(c, "migrations"):          # table absent -> not done yet
+        return False
+    return c.execute(
+        "SELECT 1 FROM migrations WHERE name=?", (name,)
+    ).fetchone() is not None
+
+
+def _mark_migration(c: sqlite3.Connection, name: str) -> None:
+    c.execute(
+        "INSERT OR REPLACE INTO migrations(name, done_at) VALUES(?, ?)",
+        (name, time.time()),
+    )
+    try:
+        c.execute("COMMIT")
+    except sqlite3.OperationalError:
+        pass          # autocommit connection: the INSERT already committed
+
+
+def _ensure_combo_cols(c: sqlite3.Connection) -> None:
+    """Add any v1 combo columns a pre-existing table lacks, in place.
+
+    Guarantees SCHEMA's CREATE INDEX ... ON combos(url) can never fail with
+    "no such column" for ANY legacy shape.  No-ops when the table is absent
+    (SCHEMA creates it whole) or already fully v1 (every column present).
+    """
+    cols = _table_cols(c, "combos")
+    if not cols:
+        return
+    for col in ("line", "url", "username", "password", "source"):
+        if col not in cols:
+            c.execute(f"ALTER TABLE combos ADD COLUMN {col} TEXT")
+    if "added_at" not in cols:
+        c.execute("ALTER TABLE combos ADD COLUMN added_at REAL")
+    try:
+        c.execute("COMMIT")
+    except sqlite3.OperationalError:
+        pass          # autocommit connection: DDL already committed
+
+
+def _copy_legacy_combos(c: sqlite3.Connection) -> int:
+    """Move combos_v0 rows into v1 combos.  Runs once, guarded by a marker.
+
+    Without the guard a 20M-row combos_v0 would be re-scanned (all INSERT OR
+    IGNORE) on every restart -- the marker makes the copy a one-time cost.
+    """
+    if _migration_done(c, "v0_combos"):
+        return 0
+    have = _table_cols(c, "combos_v0")
+    if not have:
+        _mark_migration(c, "v0_combos")
+        return 0
+    v_sel = "v" if "v" in have else "k"
+    src_sel = "src" if "src" in have else "''"
+    added_sel = "added" if "added" in have else "0"
+    now = time.time()
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        cur = c.execute(
+            f"INSERT OR IGNORE INTO combos(line, source, added_at)"
+            f" SELECT {v_sel}, {src_sel}, COALESCE(NULLIF({added_sel}, 0), ?)"
+            f" FROM combos_v0",
+            (now,),
+        )
+        n = int(cur.rowcount or 0)
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass          # sqlite already unwound it
+        raise
+    _mark_migration(c, "v0_combos")
+    return n
+
+
+def _backfill_combo_fields(c: sqlite3.Connection) -> int:
+    """v0 rows have no url/username/password: parse them out of the line.
+
+    One-time cost; later passes find no NULLs and stop immediately.
+    """
+    total = 0
+    while True:
+        rows = c.execute(
+            "SELECT id, line FROM combos WHERE url IS NULL ORDER BY id LIMIT 5000"
+        ).fetchall()
+        if not rows:
+            break
+        c.executemany(
+            "UPDATE combos SET url=?, username=?, password=? WHERE id=?",
+            [(*parse_ulp(r["line"]), r["id"]) for r in rows],
+        )
+        total += len(rows)
+        try:
+            c.execute("COMMIT")
+        except sqlite3.OperationalError:
+            pass      # autocommit connection: batch already committed
+    return total
+
+
 def init_db(path: Optional[str] = None) -> sqlite3.Connection:
     c = conn(path)
+    _migrate_legacy(c)
+    _ensure_combo_cols(c)
     c.executescript(SCHEMA)
+    _copy_legacy_combos(c)
+    _backfill_combo_fields(c)
     return c
 
 
