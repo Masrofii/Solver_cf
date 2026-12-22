@@ -193,9 +193,11 @@ def run_forever(processor: Processor, worker_id: Optional[str] = None,
             continue
         batches += 1
         if stats["claimed"]:
+            extra = (f", errors={stats.get('errors')[:3]}"
+                    if stats.get("errors") else "")
             processor.log(
-                f"batch: {stats['ok']}/{stats['claimed']} ok, {stats['inserted']} new lines,"
-                f" {stats['workers']} workers"
+                f"batch: {stats['ok']}/{stats['claimed']} ok,"
+                f" {stats['inserted']} new lines, {stats['workers']} workers{extra}"
             )
         else:
             time.sleep(idle_sleep)
@@ -223,6 +225,35 @@ def worker_main(max_batches: Optional[int] = None) -> None:  # pragma: no cover
     # (and anything the fetcher pulls in) finds one.
     asyncio.set_event_loop(worker_loop)
     client = tg_downloader.user_client("drainer")
+
+    def _log_queue_state() -> None:
+        """One-shot queue snapshot: counts + why rows failed.
+
+        The batch lines only say HOW MANY failed, not WHY; the `note` column
+        is the only record of the failure reason, so surface the top notes
+        once at startup.  Purely diagnostic -- never mutates the queue.
+        """
+        try:
+            c = db_dump.conn()
+            st = db_dump.queue_stats(db=c)
+            top = c.execute(
+                "SELECT note, COUNT(*) n FROM queue"
+                " WHERE status='failed' AND note IS NOT NULL AND TRIM(note) != ''"
+                " GROUP BY note ORDER BY n DESC LIMIT 5"
+            ).fetchall()
+            summary = "; ".join(
+                f"{row['note'][:120]!r} x{row['n']}" for row in top
+            ) or "none"
+            _log(
+                f"queue state: queued={st.get('queued', 0)},"
+                f" claimed={st.get('claimed', 0)},"
+                f" done={st.get('done', 0)},"
+                f" failed={st.get('failed', 0)}; top failure notes: {summary}"
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostic only
+            _log(f"queue state check failed: {type(exc).__name__}: {exc}")
+
+    _log_queue_state()
 
     async def _fetch(job: Dict[str, Any], dest: str) -> Dict[str, Any]:
         if not getattr(client, "connected", False):

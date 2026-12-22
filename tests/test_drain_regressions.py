@@ -17,6 +17,8 @@ so tests stub user_client / download_media_fast on the module.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import os
 import shutil
 import sqlite3
@@ -270,6 +272,69 @@ class TestTgDownloaderEnvHardening(unittest.TestCase):
         with mock.patch.dict(os.environ, {
                 "USER_SESSION": "", "API_ID": "", "API_HASH": ""}, clear=False):
             self.assertFalse(tg_downloader.session_configured())
+
+
+class TestDrainFailureVisibility(unittest.TestCase):
+    """The logs must say WHY a job failed, not just how many.
+
+    Live finding (3de6dec): batches logged '0/50 ok' for the whole legacy
+    catch-up with no trace of the reason.  The batch line now carries the
+    first error texts, and worker_main prints a one-shot queue snapshot
+    (counts + top failure notes from the `note` column) at startup.
+    """
+
+    def test_failure_notes_reach_the_log(self):
+        d, c = _fresh_db()
+        try:
+            c.execute("INSERT INTO queue(item_path, item_kind, item_ref,"
+                      " status, created_at, note)"
+                      " VALUES('/old/f.txt','file','9:9','failed',0,"
+                      "'legacy failure reason')")
+            c.execute("INSERT INTO queue(item_path, item_kind, item_ref,"
+                      " status, created_at)"
+                      " VALUES('/missing/f.txt','file','1:2','queued',0)")
+            c.commit()
+
+            class StubClient:
+                connected = True
+
+                def __init__(self):
+                    self.disconnected = False
+
+                async def start(self):
+                    pass
+
+                async def get_messages(self, chat, msg):
+                    raise RuntimeError("boom")
+
+                async def disconnect(self):
+                    self.disconnected = True
+
+            async def fake_download(client, msg, dest, log=None):
+                return {"ok": False, "error": "no media"}
+
+            buf = io.StringIO()
+            with mock.patch.object(tg_downloader, "user_client",
+                                   lambda name="ulp_worker": StubClient()), \
+                    mock.patch.object(tg_downloader, "download_media_fast",
+                                       fake_download):
+                with contextlib.redirect_stdout(buf):
+                    drain_queue.worker_main(max_batches=1)
+            out = buf.getvalue()
+
+            self.assertIn("[drain] queue state:", out,
+                          "the one-shot queue snapshot must be logged at startup")
+            self.assertIn("queued=1", out)
+            self.assertIn("failed=1", out)
+            self.assertIn("legacy failure reason", out,
+                          "top failure notes must be surfaced")
+            self.assertIn("[drain] batch: 0/1 ok", out)
+            self.assertIn("boom", out,
+                         "the batch line must carry the per-job error text")
+        finally:
+            db_dump.reset()
+            _restore_db_path()
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":
