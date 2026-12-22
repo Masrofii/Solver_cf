@@ -216,6 +216,12 @@ def worker_main(max_batches: Optional[int] = None) -> None:  # pragma: no cover
         print(f"[drain] {msg}", flush=True)
 
     worker_loop = asyncio.new_event_loop()
+    # pyrogram's first import on a thread runs sync.py at module level,
+    # which calls asyncio.get_event_loop(); a drain thread with no
+    # current loop makes that raise and kills the whole drain at startup.
+    # Set the worker loop first so the lazy import inside user_client()
+    # (and anything the fetcher pulls in) finds one.
+    asyncio.set_event_loop(worker_loop)
     client = tg_downloader.user_client("drainer")
 
     async def _fetch(job: Dict[str, Any], dest: str) -> Dict[str, Any]:

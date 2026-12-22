@@ -16,6 +16,7 @@ so tests stub user_client / download_media_fast on the module.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import sqlite3
@@ -155,6 +156,85 @@ class TestWorkerClientReuse(unittest.TestCase):
             self.assertEqual(db_dump.count_combos(db=c), 2)
             self.assertEqual(
                 c.execute("SELECT COUNT(*) FROM queue WHERE status='done'").fetchone()[0], 2,
+            )
+        finally:
+            db_dump.reset()
+            _restore_db_path()
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_worker_main_on_loopless_thread(self):
+        """Live regression 6af6280: pyrogram's first import on a thread runs
+        sync.py at module level, and that calls asyncio.get_event_loop().
+        bot.py runs worker_main on the dedicated 'inline-drain' thread, which
+        has no current loop, so the import raised RuntimeError and killed the
+        drain at startup.  worker_main must establish the loop before the
+        client (and its pyrogram import) happens."""
+        d, c = _fresh_db()
+        try:
+            c.execute("INSERT INTO queue(item_path, item_kind, item_ref, status, created_at)"
+                      " VALUES('/nonexistent/f1.txt','file','1:2','queued',0)")
+            c.commit()
+
+            observed = {}
+
+            class StubClient:
+                connected = True
+
+                def __init__(self):
+                    self.disconnected = False
+
+                async def start(self):
+                    pass
+
+                async def get_messages(self, chat, msg):
+                    return ("fake", chat, msg)
+
+                async def disconnect(self):
+                    self.disconnected = True
+
+            def fake_user_client(name="ulp_worker"):
+                # mimic pyrogram/sync.py import-time behaviour on this thread:
+                observed["loop"] = asyncio.get_event_loop()
+                observed["client"] = StubClient()
+                return observed["client"]
+
+            async def fake_download(client, msg, dest, log=None):
+                with open(dest, "w", encoding="utf-8") as fh:
+                    fh.write("example.com:alice:secret\n")
+                return {"ok": True, "path": dest}
+
+            crashes = []
+
+            def runner():
+                asyncio.set_event_loop(None)  # loopless thread, like 'inline-drain'
+                try:
+                    with mock.patch.object(tg_downloader, "user_client", fake_user_client), \
+                            mock.patch.object(tg_downloader, "download_media_fast", fake_download):
+                        drain_queue.worker_main(max_batches=1)
+                except BaseException as e:  # noqa: BLE001 - captured, asserted below
+                    crashes.append(e)
+
+            t = threading.Thread(target=runner)
+            t.start()
+            t.join(timeout=60)
+            self.assertFalse(t.is_alive(), "worker_main must finish in bounded time")
+            self.assertEqual(
+                crashes, [],
+                f"worker_main crashed on a loopless thread: {crashes!r}",
+            )
+            self.assertIsNotNone(
+                observed.get("client"),
+                "the client must be created even when the thread starts without a loop",
+            )
+            self.assertIsInstance(
+                observed["loop"], asyncio.AbstractEventLoop,
+                "get_event_loop() must return the worker's loop, not raise",
+            )
+            self.assertTrue(observed["client"].disconnected,
+                            "the client must be closed when the worker exits")
+            self.assertEqual(db_dump.count_combos(db=c), 1)
+            self.assertEqual(
+                c.execute("SELECT COUNT(*) FROM queue WHERE status='done'").fetchone()[0], 1,
             )
         finally:
             db_dump.reset()
