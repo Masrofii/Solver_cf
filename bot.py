@@ -48,6 +48,7 @@ import keys
 import ltcpay
 import plans
 import drain_queue
+import emoji_search
 from drain_queue import Processor
 
 log = logging.getLogger("ulp-bot")
@@ -210,6 +211,8 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
          InlineKeyboardButton("Plans", callback_data="menu:plans")],
         [InlineKeyboardButton("Stats", callback_data="menu:stats"),
          InlineKeyboardButton("Help", callback_data="menu:help")],
+        [InlineKeyboardButton("Emojis", callback_data="menu:emojis",
+                              icon_custom_emoji_id=5427168083074628963)],
     ])
     await say(update, f"{emojis.glyph('gear')} <b>Menu</b>", kb=kb)
 
@@ -240,7 +243,9 @@ HELP_TEXT = (
     "/checkall — file or DB, offline or live, one .txt per type\n"
     "/checkstats — per-type tallies of the 24 h cache\n\n"
     "<b>Pay</b>\n"
-    "/plans /buy /status INVxxxx /redeem CODE"
+    "/plans /buy /status INVxxxx /redeem CODE\n\n"
+    "<b>Fun</b>\n"
+    "/emojis [kw] — premium emoji ID lookup (live session or built-in bank)"
 )
 
 
@@ -989,6 +994,9 @@ async def cb_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     await safe_answer(q)
     key = q.data.split(":", 1)[1]
+    if key == "emojis":
+        await _emoji_prompt(update, q)
+        return
     text = {
         "ingest": "/batch url1 ; url2\n/batchfiles … /done\n/dumps /dumped N",
         "extract": "/combo kw\n/keys\n/apikeys\n/ipports",
@@ -1015,6 +1023,170 @@ async def cb_category(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await q.edit_message_text(f"<b>{esc(kind)}</b> ({len(found)})\n"
                               f"<pre>{esc(chr(10).join(found))[:3500]}</pre>",
                               parse_mode=ParseMode.HTML)
+
+
+# --------------------------------------------------------------------------- #
+# premium emoji ID lookup — Nexa style: <tg-emoji> tags + premium icons on the
+# buttons. Live MTProto search via the owner user session; falls back to the
+# built-in verified bank (works with no session at all) on any failure.
+# --------------------------------------------------------------------------- #
+
+_EMOJI_GRID_LIMIT = 48
+_EMOJI_SAMPLES = ("gem", "fire", "sparkles", "crown", "check", "star")
+_EMOJI_META: Dict[int, Dict[str, Any]] = {}  # doc id -> live details cache
+
+
+def _bank(name: str) -> Dict[str, Any]:
+    for e in emoji_search.BANK:
+        if e["name"] == name:
+            return e
+    raise KeyError(name)
+
+
+def _tg_emoji(doc_id: int, glyph: str) -> str:
+    """Telegram's <tg-emoji> HTML tag — renders the premium emoji inline."""
+    return f'<tg-emoji emoji-id="{doc_id}">{glyph}</tg-emoji>'
+
+
+async def _emoji_show(update, q, text: str, kb=None) -> None:
+    if q is not None:
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML,
+                                  reply_markup=kb)
+    else:
+        await say(update, text, kb=kb)
+
+
+def _emoji_sample_kb():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    entries = [e for n in _EMOJI_SAMPLES
+               for e in emoji_search.catalog_search(n)[:1]]
+    rows = [[InlineKeyboardButton(
+                e["name"], callback_data=f"emojis:kw:{e['name']}",
+                style="success", icon_custom_emoji_id=e["id"])
+             for e in row]
+            for row in emoji_search.chunk(entries, 3)]
+    return InlineKeyboardMarkup(rows)
+
+
+def _emoji_back_btn():
+    from telegram import InlineKeyboardButton
+    b = _bank("back")
+    return InlineKeyboardButton(f"{b['glyph']} New search",
+                                callback_data="emojis:back",
+                                style="danger", icon_custom_emoji_id=b["id"])
+
+
+async def _emoji_prompt(update, q) -> None:
+    gem = _bank("gem")
+    text = (f'{_tg_emoji(gem["id"], gem["glyph"])} <b>Premium emoji search</b>\n'
+            f'Send a keyword or tap a sample — buttons wear the real '
+            f'premium icons.\n'
+            f'Live search rides the owner user session; the built-in bank '
+            f'({len(emoji_search.BANK)} verified IDs) always works.\n\n'
+            f'<code>/emojis fire</code> works too.')
+    await _emoji_show(update, q, text, kb=_emoji_sample_kb())
+
+
+async def _emoji_no_match(update, q, keyword: str) -> None:
+    gem = _bank("gem")
+    text = (f'{_tg_emoji(gem["id"], gem["glyph"])} No premium emoji match '
+            f'<b>{esc(keyword)}</b>. Try a sample or a shorter keyword:')
+    await _emoji_show(update, q, text, kb=_emoji_sample_kb())
+
+
+async def _emoji_grid(update, q, keyword: str, doc_ids: List[int],
+                     source: str) -> None:
+    gem = _bank("gem")
+    top = doc_ids[:_EMOJI_GRID_LIMIT]
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    rows = []
+    for row in emoji_search.chunk(top, 3):
+        btns = []
+        for i in row:
+            meta = _EMOJI_META.get(i) or {}
+            entry = emoji_search.bank_entry(i)
+            label = meta.get("alt") or (entry["name"] if entry else "custom emoji")
+            btns.append(InlineKeyboardButton(
+                label, callback_data=f"emojis:id:{i}",
+                icon_custom_emoji_id=i))
+        rows.append(btns)
+    rows.append([_emoji_back_btn()])
+    more = f" (showing {len(top)})" if len(doc_ids) > len(top) else ""
+    src = "live session" if source == "live" else "built-in bank"
+    text = (f'{_tg_emoji(gem["id"], gem["glyph"])} <b>{esc(keyword)}</b> — '
+            f'{len(doc_ids)} premium emoji{more} · via {src}\n'
+            f'Tap for the ID:')
+    await _emoji_show(update, q, text, kb=InlineKeyboardMarkup(rows))
+
+
+async def _run_emoji_search(update, keyword: str, q) -> None:
+    keyword = (keyword or "").strip()
+    if not keyword:
+        await _emoji_prompt(update, q)
+        return
+    if emoji_search.available():
+        searcher = emoji_search.get_searcher()
+        try:
+            ids = await searcher.search(keyword)
+        except Exception as exc:
+            log.warning("live emoji search failed, using built-in bank: %s",
+                        exc)
+            ids = []
+        if ids:
+            top = ids[:_EMOJI_GRID_LIMIT]
+            try:
+                _EMOJI_META.update(await searcher.details(top))
+            except Exception as exc:
+                log.warning("emoji details failed: %s", exc)
+            await _emoji_grid(update, q, keyword, top, "live")
+            return
+    hits = emoji_search.catalog_search(keyword)
+    if not hits:
+        await _emoji_no_match(update, q, keyword)
+        return
+    await _emoji_grid(update, q, keyword, [e["id"] for e in hits], "bank")
+
+
+async def _emoji_detail(q, doc_id: int) -> None:
+    entry = emoji_search.bank_entry(doc_id)
+    meta = _EMOJI_META.get(doc_id) or {}
+    name = meta.get("alt") or (entry["name"] if entry else "custom emoji")
+    glyph = (entry or {}).get("glyph") or "🔎"
+    free = meta.get("free")
+    kind = "free" if free is True else (
+        "premium" if free is False or entry else "custom")
+    mime = meta.get("mime") or ""
+    anim = " · animated" if "anim" in mime or "video" in mime else ""
+    text = (f'{_tg_emoji(doc_id, glyph)} <b>{esc(name)}</b> · {kind}{anim}\n'
+            f'Link:\n<pre>{emoji_search.link(doc_id)}</pre>\n'
+            f'ID (copy):\n<pre>{doc_id}</pre>\n'
+            f'Button icon: <code>icon_custom_emoji_id={doc_id}</code>')
+    from telegram import InlineKeyboardMarkup
+    kb = InlineKeyboardMarkup([[_emoji_back_btn()]])
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML,
+                              reply_markup=kb)
+
+
+async def cmd_emojis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    keyword = " ".join(context.args or [])
+    if keyword:
+        await _run_emoji_search(update, keyword, None)
+    else:
+        await _emoji_prompt(update, None)
+
+
+async def cb_emojis(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await safe_answer(q)
+    parts = q.data.split(":", 2)
+    kind = parts[1] if len(parts) > 1 else "back"
+    if kind == "kw":
+        await _run_emoji_search(update,
+                                parts[2] if len(parts) > 2 else "", q)
+    elif kind == "id" and len(parts) > 2 and parts[2].isdigit():
+        await _emoji_detail(q, int(parts[2]))
+    else:
+        await _emoji_prompt(update, q)
 
 
 # --------------------------------------------------------------------------- #
@@ -1048,6 +1220,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("login", cmd_login))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("emojis", cmd_emojis))
 
     app.add_handler(CommandHandler("batch", cmd_batch))
     app.add_handler(CommandHandler("batchfiles", cmd_batchfiles))
@@ -1091,6 +1264,7 @@ def build_app() -> Application:
     app.add_handler(CallbackQueryHandler(cb_buy, pattern=r"^buy:"))
     app.add_handler(CallbackQueryHandler(cb_menu, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(cb_category, pattern=r"^cat:"))
+    app.add_handler(CallbackQueryHandler(cb_emojis, pattern=r"^emojis:"))
 
     app.add_error_handler(on_error)
     return app
