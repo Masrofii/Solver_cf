@@ -1031,6 +1031,27 @@ async def cb_category(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # built-in verified bank (works with no session at all) on any failure.
 # --------------------------------------------------------------------------- #
 
+import inspect as _inspect
+from telegram import InlineKeyboardButton as _IKB
+
+# The live Render image may run an older PTB that lacks `style` (and even
+# `icon_custom_emoji_id`). Feature-detect once at import and only pass the
+# kwargs the installed PTB actually accepts — a button build must never be
+# able to crash the /emojis handler.
+_IKB_PARAMS = set(_inspect.signature(_IKB.__init__).parameters)
+
+
+def _ibutton(text: str, callback_data: str = None, style: str = None,
+             icon: Optional[int] = None) -> "_IKB":
+    """InlineKeyboardButton that tolerates old and new PTB builds."""
+    kwargs = {"callback_data": callback_data}
+    if icon is not None and "icon_custom_emoji_id" in _IKB_PARAMS:
+        kwargs["icon_custom_emoji_id"] = icon
+    if style is not None and "style" in _IKB_PARAMS:
+        kwargs["style"] = style
+    return _IKB(text, **kwargs)
+
+
 _EMOJI_GRID_LIMIT = 48
 _EMOJI_SAMPLES = ("gem", "fire", "sparkles", "crown", "check", "star")
 _EMOJI_META: Dict[int, Dict[str, Any]] = {}  # doc id -> live details cache
@@ -1057,23 +1078,20 @@ async def _emoji_show(update, q, text: str, kb=None) -> None:
 
 
 def _emoji_sample_kb():
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram import InlineKeyboardMarkup
     entries = [e for n in _EMOJI_SAMPLES
                for e in emoji_search.catalog_search(n)[:1]]
-    rows = [[InlineKeyboardButton(
-                e["name"], callback_data=f"emojis:kw:{e['name']}",
-                style="success", icon_custom_emoji_id=e["id"])
+    rows = [[_ibutton(e["name"], f"emojis:kw:{e['name']}",
+                      style="success", icon=e["id"])
              for e in row]
             for row in emoji_search.chunk(entries, 3)]
     return InlineKeyboardMarkup(rows)
 
 
 def _emoji_back_btn():
-    from telegram import InlineKeyboardButton
     b = _bank("back")
-    return InlineKeyboardButton(f"{b['glyph']} New search",
-                                callback_data="emojis:back",
-                                style="danger", icon_custom_emoji_id=b["id"])
+    return _ibutton(f"{b['glyph']} New search", "emojis:back",
+                    style="danger", icon=b["id"])
 
 
 async def _emoji_prompt(update, q) -> None:
@@ -1098,7 +1116,7 @@ async def _emoji_grid(update, q, keyword: str, doc_ids: List[int],
                      source: str) -> None:
     gem = _bank("gem")
     top = doc_ids[:_EMOJI_GRID_LIMIT]
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram import InlineKeyboardMarkup
     rows = []
     for row in emoji_search.chunk(top, 3):
         btns = []
@@ -1106,9 +1124,7 @@ async def _emoji_grid(update, q, keyword: str, doc_ids: List[int],
             meta = _EMOJI_META.get(i) or {}
             entry = emoji_search.bank_entry(i)
             label = meta.get("alt") or (entry["name"] if entry else "custom emoji")
-            btns.append(InlineKeyboardButton(
-                label, callback_data=f"emojis:id:{i}",
-                icon_custom_emoji_id=i))
+            btns.append(_ibutton(label, f"emojis:id:{i}", icon=i))
         rows.append(btns)
     rows.append([_emoji_back_btn()])
     more = f" (showing {len(top)})" if len(doc_ids) > len(top) else ""
