@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CHUNK = 1024 * 1024
 START = 8
@@ -38,21 +38,45 @@ def _client():
     return Client
 
 
+def _env_session_and_creds() -> Tuple[str, int, str]:
+    """(session_string, api_id, api_hash) under either env naming.
+
+    A malformed API_ID becomes 0 instead of crashing env parsing at import
+    time; session_configured() then simply reports "not configured".
+    """
+    session = (os.environ.get("USER_SESSION")
+               or os.environ.get("TELEGRAM_USER_SESSION") or "").strip()
+    raw_id = os.environ.get("API_ID") or os.environ.get("TELEGRAM_API_ID") or ""
+    try:
+        api_id = int(raw_id.strip())
+    except ValueError:
+        api_id = 0
+    api_hash = (os.environ.get("API_HASH")
+                or os.environ.get("TELEGRAM_API_HASH") or "").strip()
+    return session, api_id, api_hash
+
+
 def user_client(name: str = "ulp_worker") -> Any:
     """Pyrogram client for the owner session.
 
     Prefers the USER_SESSION string (in-memory, survives ephemeral disks like a
-    Render worker). Falls back to a file-based session for local runs where no
-    string was exported.
+    Render worker).  Falls back to the dashboard's legacy env names
+    (TELEGRAM_USER_SESSION / TELEGRAM_API_ID / TELEGRAM_API_HASH), which the
+    live Render service carries, then to a file-based session for local runs.
     """
     Client = _client()
-    session = (os.environ.get("USER_SESSION") or "").strip()
-    api_id = int(os.environ.get("API_ID", "0") or 0)
-    api_hash = (os.environ.get("API_HASH") or "").strip()
+    session, api_id, api_hash = _env_session_and_creds()
     if session:
         return Client(name, api_id=api_id, api_hash=api_hash,
                       session_string=session, in_memory=True)
     return Client(name)
+
+
+def session_configured() -> bool:
+    """True when a complete credential triple (session + id + hash) exists
+    under either env naming."""
+    session, api_id, api_hash = _env_session_and_creds()
+    return bool(session and api_id and api_hash)
 
 
 async def _chunk_count(client: Any, location: Any, size: int) -> int:

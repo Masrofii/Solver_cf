@@ -1,0 +1,196 @@
+"""Pre-deploy hardening regressions for the drain worker (critic findings).
+
+* run_job must drive an async fetcher on a fresh event loop: the drain loop
+  runs on a worker thread, and get_event_loop() raises RuntimeError there on
+  Python >= 3.10 (confirmed empirically on 3.14.5).
+* run_forever must survive a transient DB error instead of killing the drain
+  thread for the whole process lifetime.
+* worker_main must open exactly one Pyrogram client for the whole run
+  (per-file reconnect would burn the catch-up on handshakes).
+* tg_downloader env parsing must not crash on a non-numeric API_ID, and
+  session_configured() must require the full credential triple.
+
+pyrogram is never imported here: tg_downloader keeps it behind lazy imports,
+so tests stub user_client / download_media_fast on the module.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import db_dump
+import drain_queue
+import tg_downloader
+
+
+def _fresh_db():
+    db_dump.reset()
+    d = tempfile.mkdtemp(prefix="drain_test_")
+    path = os.path.join(d, "combo_db.sqlite")
+    db_dump.DB_PATH = path       # default conn() target for the worker threads
+    c = db_dump.init_db(path)
+    return d, c
+
+
+def _restore_db_path():
+    db_dump.DB_PATH = os.environ.get("COMBO_DB_PATH", "./combo_db.sqlite")
+
+
+class TestAsyncFetcherOffMainThread(unittest.TestCase):
+    """The fetcher returns a coroutine; run_job must complete it even when
+    called from a non-main thread (the real drain path)."""
+
+    def test_run_job_async_fetcher_from_worker_thread(self):
+        d, c = _fresh_db()
+        try:
+            async def fetch(job, dest):
+                with open(dest, "w", encoding="utf-8") as fh:
+                    fh.write("example.com:alice:secret\n")
+                return {"ok": True, "path": dest}
+
+            proc = drain_queue.Processor(fetcher=fetch, workdir=os.path.join(d, "work"))
+            job = {"id": 1, "item_path": os.path.join(d, "missing.txt"),
+                   "item_ref": "1:2"}
+            results = []
+            t = threading.Thread(target=lambda: results.append(proc.run_job(job)))
+            t.start()
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(len(results), 1)
+            self.assertTrue(
+                results[0].get("ok"),
+                f"an async fetcher must work off the main thread: {results[0].get('error')}",
+            )
+            self.assertEqual(results[0]["inserted"], 1)
+            self.assertEqual(db_dump.count_combos(db=c), 1)
+        finally:
+            db_dump.reset()
+            _restore_db_path()
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestRunForeverResilience(unittest.TestCase):
+    """A transient DB error must be retried, not fatal to the drain thread."""
+
+    def test_transient_db_error_does_not_kill_loop(self):
+        d, c = _fresh_db()
+        try:
+            calls = {"n": 0}
+
+            def flaky(n=50, worker_id=None, now=None, kinds=None):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return []
+
+            proc = drain_queue.Processor(workdir=os.path.join(d, "work"))
+            with mock.patch.object(db_dump, "claim_queue_batch", flaky):
+                drain_queue.run_forever(proc, max_batches=1, idle_sleep=0.05)
+            self.assertEqual(
+                calls["n"], 2,
+                "the failed claim must be retried instead of killing the loop",
+            )
+        finally:
+            db_dump.reset()
+            _restore_db_path()
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestWorkerClientReuse(unittest.TestCase):
+    """One Pyrogram client for the whole run, closed on exit."""
+
+    def test_single_client_across_jobs(self):
+        d, c = _fresh_db()
+        try:
+            c.execute("INSERT INTO queue(item_path, item_kind, item_ref, status, created_at)"
+                      " VALUES('/nonexistent/f1.txt','file','1:2','queued',0)")
+            c.execute("INSERT INTO queue(item_path, item_kind, item_ref, status, created_at)"
+                      " VALUES('/nonexistent/f2.txt','file','1:2','queued',0)")
+
+            created = {"n": 0}
+
+            class StubClient:
+                connected = True
+
+                def __init__(self):
+                    self.disconnected = False
+
+                async def start(self):
+                    pass
+
+                async def get_messages(self, chat, msg):
+                    return ("fake", chat, msg)
+
+                async def disconnect(self):
+                    self.disconnected = True
+
+            def fake_user_client(name="ulp_worker"):
+                created["n"] += 1
+                created["last"] = StubClient()
+                return created["last"]
+
+            async def fake_download(client, msg, dest, log=None):
+                with open(dest, "w", encoding="utf-8") as fh:
+                    fh.write(f"example.com:{os.path.basename(dest)}:secret\n")
+                return {"ok": True, "path": dest}
+
+            with mock.patch.object(tg_downloader, "user_client", fake_user_client), \
+                    mock.patch.object(tg_downloader, "download_media_fast", fake_download):
+                drain_queue.worker_main(max_batches=1)
+
+            self.assertEqual(
+                created["n"], 1,
+                "the worker must open exactly one TG client for the whole run, not one per file",
+            )
+            self.assertTrue(
+                created["last"].disconnected,
+                "the client must be closed when the worker exits",
+            )
+            self.assertEqual(db_dump.count_combos(db=c), 2)
+            self.assertEqual(
+                c.execute("SELECT COUNT(*) FROM queue WHERE status='done'").fetchone()[0], 2,
+            )
+        finally:
+            db_dump.reset()
+            _restore_db_path()
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestTgDownloaderEnvHardening(unittest.TestCase):
+    """A non-numeric API_ID must not crash import-time env parsing, and
+    session_configured() must demand the full credential triple."""
+
+    def test_bad_api_id_is_coerced_to_zero(self):
+        with mock.patch.dict(os.environ, {
+                "API_ID": "not-a-number", "API_HASH": "abc", "USER_SESSION": "sess"},
+                clear=False):
+            session, api_id, api_hash = tg_downloader._env_session_and_creds()
+            self.assertEqual((session, api_id, api_hash), ("sess", 0, "abc"))
+
+    def test_session_configured_needs_full_triple(self):
+        with mock.patch.dict(os.environ, {
+                "USER_SESSION": "s", "API_ID": "123", "API_HASH": "h",
+                "TELEGRAM_USER_SESSION": "", "TELEGRAM_API_ID": "",
+                "TELEGRAM_API_HASH": ""}, clear=False):
+            self.assertTrue(tg_downloader.session_configured())
+        with mock.patch.dict(os.environ, {
+                "USER_SESSION": "s", "API_ID": "123", "API_HASH": "",
+                "TELEGRAM_USER_SESSION": "", "TELEGRAM_API_ID": "",
+                "TELEGRAM_API_HASH": ""}, clear=False):
+            self.assertFalse(
+                tg_downloader.session_configured(),
+                "a session without an api hash must not count as configured",
+            )
+        with mock.patch.dict(os.environ, {
+                "USER_SESSION": "", "API_ID": "", "API_HASH": ""}, clear=False):
+            self.assertFalse(tg_downloader.session_configured())
+
+
+if __name__ == "__main__":
+    unittest.main()

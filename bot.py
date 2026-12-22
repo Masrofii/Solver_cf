@@ -52,7 +52,8 @@ from drain_queue import Processor
 
 log = logging.getLogger("ulp-bot")
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+BOT_TOKEN = (os.environ.get("BOT_TOKEN")
+             or os.environ.get("TELEGRAM_BOT_TOKEN") or "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)
 STATE_PATH = os.environ.get("BOT_STATE_PATH", "/tmp/bot_state.pkl")
 WORKDIR = os.environ.get("WORKDIR", "./work")
@@ -1098,10 +1099,13 @@ def build_app() -> Application:
 def start_inline_drain() -> None:
     """Run the claim loop beside the bot (single-worker deploys).
 
-    Enabled with INLINE_DRAIN=1. Safe either way: claims are transactional, so
-    extra drain processes never duplicate work — they just idle.
+    ON by default (single-worker deploys must drain their own queue; the
+    live Render service sets no env vars at all).  Disable with
+    INLINE_DRAIN=0/false when dedicated drain processes run instead.  Safe
+    either way: claims are transactional, so extra drain processes never
+    duplicate work — they just idle.
     """
-    if (os.environ.get("INLINE_DRAIN") or "").strip().lower() not in ("1", "true", "yes"):
+    if (os.environ.get("INLINE_DRAIN", "1") or "1").strip().lower() not in ("1", "true", "yes"):
         return
 
     def _run() -> None:
@@ -1121,6 +1125,7 @@ def main() -> None:  # pragma: no cover
     )
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN not set")
+    log.info("Bot starting…")     # first line must appear before any DB work
     db_dump.init_db()
     db_dump.start_combo_backfill()   # background: never blocks polling startup
     load_state()

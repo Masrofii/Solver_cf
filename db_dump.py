@@ -202,11 +202,18 @@ def reset(path: Optional[str] = None) -> None:
 #   2. _ensure_combo_cols     add any missing v1 columns in place, so SCHEMA's
 #                            CREATE INDEX ... ON combos(url) can never fail
 #   3. executescript(SCHEMA)  build the v1 tables + indexes (fresh combos table)
-#   4. _copy_legacy_combos    move combos_v0 rows into v1 combos (once, marked)
-#   5. start_combo_backfill   parse url/username/password out of each legacy
-#                             line -- runs in a background thread (resumable
-#                             watermark in migration_progress) so a multi-
-#                             million-row catch-up never blocks boot/polling
+#   4. start_combo_backfill   background pipeline (resumable watermarks in
+#                             migration_progress), so a multi-million-row
+#                             catch-up never blocks boot/polling:
+#                             a) _copy_legacy_queue        pending v0 dump_queue
+#                                rows -> v1 queue (idempotent, every boot)
+#                             b) _copy_legacy_combos_chunked  combos_v0 -> combos
+#                                in kill-resumable chunks (rowid watermark
+#                                'combo_v0_copy', marker 'v0_combos')
+#                             c) _backfill_combo_fields    parse url/username/
+#                                password out of each legacy line
+#                                (watermark 'combo_backfill', marker
+#                                'v0_combo_backfill')
 # --------------------------------------------------------------------------- #
 
 def _table_cols(c: sqlite3.Connection, table: str) -> set:
@@ -267,14 +274,35 @@ def _ensure_combo_cols(c: sqlite3.Connection) -> None:
         pass          # autocommit connection: DDL already committed
 
 
-def _copy_legacy_combos(c: sqlite3.Connection) -> int:
-    """Move combos_v0 rows into v1 combos.  Runs once, guarded by a marker.
-
-    Without the guard a 20M-row combos_v0 would be re-scanned (all INSERT OR
-    IGNORE) on every restart -- the marker makes the copy a one-time cost.
-    """
-    if _migration_done(c, "v0_combos"):
+def _combo_copy_watermark(c: sqlite3.Connection) -> int:
+    if not _table_cols(c, "migration_progress"):
         return 0
+    r = c.execute(
+        "SELECT watermark FROM migration_progress WHERE name='combo_v0_copy'"
+    ).fetchone()
+    return int(r[0]) if r else 0
+
+
+def _save_combo_copy_watermark(c: sqlite3.Connection, wm: int) -> None:
+    c.execute(
+        "INSERT INTO migration_progress(name, watermark) VALUES('combo_v0_copy', ?)"
+        " ON CONFLICT(name) DO UPDATE SET watermark=excluded.watermark",
+        (wm,),
+    )
+
+
+def _copy_legacy_combos_chunked(c: sqlite3.Connection, batch: int = 50000,
+                                log_every: int = 20) -> int:
+    """Move combos_v0 rows into v1 combos in kill-resumable chunks.
+
+    The original single-transaction copy of the production 20M-row table
+    stalled boot for minutes and, when killed, rolled the whole thing back;
+    chunking makes each unit of work O(batch) and persists a rowid watermark
+    ('combo_v0_copy') per committed chunk, so a restart resumes where it
+    stopped.  combos_v0 is rowid-backed (k TEXT PRIMARY KEY, no WITHOUT
+    ROWID) and frozen once the stable build stops writing to it, so the
+    rowid cursor never chases moving rows.
+    """
     have = _table_cols(c, "combos_v0")
     if not have:
         _mark_migration(c, "v0_combos")
@@ -283,24 +311,88 @@ def _copy_legacy_combos(c: sqlite3.Connection) -> int:
     src_sel = "src" if "src" in have else "''"
     added_sel = "added" if "added" in have else "0"
     now = time.time()
-    c.execute("BEGIN IMMEDIATE")
-    try:
-        cur = c.execute(
-            f"INSERT OR IGNORE INTO combos(line, source, added_at)"
-            f" SELECT {v_sel}, {src_sel}, COALESCE(NULLIF({added_sel}, 0), ?)"
-            f" FROM combos_v0",
-            (now,),
-        )
-        n = int(cur.rowcount or 0)
-        c.execute("COMMIT")
-    except Exception:
+    wm = _combo_copy_watermark(c)
+    total = 0
+    while True:
+        end = c.execute(
+            "SELECT MAX(rowid) FROM ("
+            "SELECT rowid FROM combos_v0 WHERE rowid > ? ORDER BY rowid LIMIT ?)",
+            (wm, batch),
+        ).fetchone()[0]
+        if end is None:
+            break
+        end = int(end)
+        c.execute("SAVEPOINT combo_v0_copy_chunk")
         try:
-            c.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass          # sqlite already unwound it
-        raise
+            cur = c.execute(
+                f"INSERT OR IGNORE INTO combos(line, source, added_at)"
+                f" SELECT {v_sel}, {src_sel}, COALESCE(NULLIF({added_sel}, 0), ?)"
+                f" FROM combos_v0 WHERE rowid > ? AND rowid <= ?"
+                f" AND {v_sel} IS NOT NULL",
+                (now, wm, end),
+            )
+            total += int(cur.rowcount or 0)
+            _save_combo_copy_watermark(c, end)
+            c.execute("RELEASE SAVEPOINT combo_v0_copy_chunk")
+        except BaseException:
+            c.execute("ROLLBACK TO SAVEPOINT combo_v0_copy_chunk")
+            c.execute("RELEASE SAVEPOINT combo_v0_copy_chunk")
+            raise
+        wm = end
+        if log_every and total and (total // batch) % log_every == 0:
+            log.info("combo v0 copy: %d rows, watermark=%d", total, wm)
     _mark_migration(c, "v0_combos")
-    return n
+    return total
+
+
+def _copy_legacy_queue(c: sqlite3.Connection) -> int:
+    """Move pending v0 dump_queue rows into the v1 queue (idempotent).
+
+    Without this, the 2000+ files still pending in v0's dump_queue would be
+    orphaned by the update (v1 only drains its own `queue` table).  The v1
+    fetcher re-downloads from Telegram via item_ref (chat_id:message_id),
+    exactly what the v0 rows carry.  Re-running on every boot is a cheap
+    no-op: a row the v1 queue already holds is skipped (NOT EXISTS guard,
+    with INSERT OR IGNORE as the final backstop), and it picks up anything
+    the stable build enqueued during a rollback.  'done' rows are skipped
+    (already ingested by v0), and the dump_queue table itself is left
+    untouched so a rollback keeps draining it.
+
+    item_path: the v0 filename when unique among pending rows, suffixed
+    with unique_id on name collisions (or when the name is empty, in which
+    case unique_id stands in for the name).  A pending row whose name
+    collides with a PRE-EXISTING v1 queue row carrying a different item_ref
+    is suffixed too -- INSERT OR IGNORE alone would silently drop it and
+    orphan the v0 download.  A row the v1 queue already holds (same path,
+    same ref) is skipped, which is what makes every-boot re-runs a no-op.
+    """
+    if not _table_cols(c, "dump_queue"):
+        return 0
+    cur = c.execute(
+        "INSERT OR IGNORE INTO queue(item_path, item_kind, item_ref,"
+        " status, attempts, created_at)"
+        " SELECT src.item_path, 'file', src.item_ref, 'queued', 0, src.created_at"
+        " FROM ("
+        "  SELECT CASE"
+        "    WHEN TRIM(COALESCE(d.name, '')) = '' THEN d.unique_id"
+        "    WHEN dup.cnt > 1 THEN d.name || '#' || d.unique_id"
+        "    WHEN v1q.item_path IS NOT NULL AND COALESCE(v1q.item_ref, '')"
+        "         != COALESCE(d.chat_id, '') || ':' || COALESCE(CAST(d.message_id AS TEXT), '0')"
+        "         THEN d.name || '#' || d.unique_id"
+        "    ELSE d.name END AS item_path,"
+        "   COALESCE(d.chat_id, '') || ':' || COALESCE(CAST(d.message_id AS TEXT), '0') AS item_ref,"
+        "   COALESCE(d.queued_at, 0) AS created_at"
+        "  FROM dump_queue d"
+        "  LEFT JOIN ("
+        "    SELECT name, COUNT(*) cnt FROM dump_queue"
+        "    WHERE state != 'done' AND TRIM(COALESCE(name, '')) != ''"
+        "    GROUP BY name) dup ON dup.name = d.name"
+        "  LEFT JOIN queue v1q ON v1q.item_path = d.name"
+        "  WHERE d.state != 'done' AND COALESCE(d.unique_id, '') != ''"
+        " ) src"
+        " WHERE NOT EXISTS (SELECT 1 FROM queue q WHERE q.item_path = src.item_path)",
+    )
+    return int(cur.rowcount or 0)
 
 
 def _backfill_combo_fields(c: sqlite3.Connection, watermark: int = 0,
@@ -359,15 +451,45 @@ def _backfill_watermark(c: sqlite3.Connection) -> int:
 
 def start_combo_backfill(path: Optional[str] = None,
                          force: bool = False) -> Optional[threading.Thread]:
-    """Run the legacy combo backfill in a daemon thread; never blocks startup.
+    """Run the legacy migration pipeline in a daemon thread; never blocks startup.
 
-    The bot must be able to serve users while a multi-million-row catch-up
-    chews through (it only enriched columns that v0 rows lack, and new v1
-    inserts already carry their own parsed fields).  Safe to call on every
-    boot: it no-ops once no NULLs remain, unless force=True.
+    Pipeline steps (each kill-resumable):
+      1. _copy_legacy_queue           pending v0 dump_queue -> v1 queue
+                                      (idempotent, O(pending rows), every boot)
+      2. _copy_legacy_combos_chunked  combos_v0 -> combos in chunks
+                                      (watermark 'combo_v0_copy', marker 'v0_combos')
+      3. _backfill_combo_fields       parse url/username/password out of each
+                                      legacy line (watermark 'combo_backfill',
+                                      marker 'v0_combo_backfill')
+
+    The bot serves users while a multi-million-row catch-up runs in the
+    background.  Early-returns only when BOTH combo markers are set and no
+    v0 queue rows are pending.  Poisoned-state safe: if a previous boot
+    marked 'v0_combo_backfill' before the copy had committed (combos still
+    empty), the missing 'v0_combos' marker re-runs step 2, and the fresh
+    copy's reinserted NULLs force step 3 to run again.
     """
-    if not force and _migration_done(conn(path), "v0_combo_backfill"):
-        return None
+    # connect(), not conn(): this check runs on the caller's thread (main in
+    # production), and conn() caches one handle per (thread, path).  Closing a
+    # cached handle would hand the next conn() call on this thread a closed
+    # connection ("Cannot operate on a closed database" in main()'s
+    # load_state()).  A transient handle keeps the cache untouched.
+    c0 = connect(path)
+    pending_q = 0
+    try:
+        if not force:
+            if _migration_done(c0, "v0_combos") and _migration_done(c0, "v0_combo_backfill"):
+                if _table_cols(c0, "dump_queue"):
+                    pending_q = int(c0.execute(
+                        "SELECT COUNT(*) FROM dump_queue WHERE state != 'done'"
+                    ).fetchone()[0])
+                if pending_q == 0:
+                    return None
+    finally:
+        try:
+            c0.close()
+        except Exception:
+            pass
 
     def _run() -> None:
         c = conn(path)
@@ -375,12 +497,23 @@ def start_combo_backfill(path: Optional[str] = None,
             "CREATE TABLE IF NOT EXISTS migration_progress ("
             "name TEXT PRIMARY KEY, watermark INTEGER NOT NULL DEFAULT 0)"
         )
-        wm = _backfill_watermark(c)
+        nq = 0
         try:
-            n = _backfill_combo_fields(c, watermark=wm)
-            _mark_migration(c, "v0_combo_backfill")
-            if n:
-                log.info("combo backfill finished: %d rows", n)
+            nq = _copy_legacy_queue(c)
+        except Exception:
+            log.exception("legacy queue copy failed (retries next boot)")
+        copied = 0
+        try:
+            if force or not _migration_done(c, "v0_combos"):
+                copied = _copy_legacy_combos_chunked(c)
+        except Exception:
+            log.exception("combo v0 copy failed (resumes next boot)")
+        try:
+            if force or not _migration_done(c, "v0_combo_backfill") or copied > 0:
+                n = _backfill_combo_fields(c, watermark=_backfill_watermark(c))
+                _mark_migration(c, "v0_combo_backfill")
+                if n:
+                    log.info("combo backfill finished: %d rows", n)
         except Exception:
             log.exception("combo backfill failed (will resume next boot)")
         finally:
@@ -388,19 +521,27 @@ def start_combo_backfill(path: Optional[str] = None,
                 c.close()
             except Exception:
                 pass
+        if nq:
+            log.info("legacy queue: %d pending v0 rows moved to v1 queue", nq)
 
     t = threading.Thread(target=_run, name="combo-backfill", daemon=True)
     t.start()
-    log.info("combo backfill started in background")
+    log.info("legacy migration pipeline started in background")
     return t
 
 
 def init_db(path: Optional[str] = None) -> sqlite3.Connection:
+    """Make the DB v1-ready and return the connection.  O(1): the legacy
+    row copy and field backfill run in the background pipeline
+    (start_combo_backfill) so a 20M-row catch-up never blocks boot."""
     c = conn(path)
     _migrate_legacy(c)
     _ensure_combo_cols(c)
     c.executescript(SCHEMA)
-    _copy_legacy_combos(c)
+    if not _table_cols(c, "combos_v0"):
+        # Fresh DB (or fully migrated): record the copy marker now so the
+        # pipeline only has to run the cheap queue catch-up + backfill pass.
+        _mark_migration(c, "v0_combos")
     return c
 
 
@@ -417,7 +558,9 @@ _ULP_RE = re.compile(
 
 def parse_ulp(line: str) -> Tuple[str, str, str]:
     """url:user:pass -> (url, user, pass).  Never raises."""
-    line = line.strip()
+    line = (line or "").strip()
+    if not line:
+        return "", "", ""
     m = _ULP_RE.match(line)
     if m:
         return m.group("url"), m.group("user"), m.group("pass")

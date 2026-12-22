@@ -123,7 +123,14 @@ class Processor:
             if self.fetcher and not os.path.exists(path):
                 result = self.fetcher(job, dest)
                 if asyncio.iscoroutine(result):
-                    result = asyncio.get_event_loop().run_until_complete(result)
+                    # The drain loop runs on a worker thread: there is no
+                    # implicit event loop there (get_event_loop() raises on
+                    # Python >= 3.10), so drive the coroutine on a fresh one.
+                    loop = asyncio.new_event_loop()
+                    try:
+                        result = loop.run_until_complete(result)
+                    finally:
+                        loop.close()
                 if isinstance(result, dict) and not result.get("ok", True):
                     db_dump.mark_queue_failed(job["id"], str(result.get("error"))[:200])
                     return {"ok": False, "job": job["id"], "error": result.get("error")}
@@ -176,7 +183,14 @@ def run_forever(processor: Processor, worker_id: Optional[str] = None,
                 idle_sleep: float = 3.0, max_batches: Optional[int] = None) -> None:
     batches = 0
     while True:
-        stats = drain_once(processor, worker_id=worker_id)
+        try:
+            stats = drain_once(processor, worker_id=worker_id)
+        except Exception as exc:
+            # A transient DB/network error must not kill the drain thread
+            # for the process lifetime: log it, back off, and retry.
+            processor.log(f"drain error ({type(exc).__name__}: {exc}); retrying in {idle_sleep}s")
+            time.sleep(idle_sleep)
+            continue
         batches += 1
         if stats["claimed"]:
             processor.log(
@@ -190,22 +204,43 @@ def run_forever(processor: Processor, worker_id: Optional[str] = None,
 
 
 def worker_main(max_batches: Optional[int] = None) -> None:  # pragma: no cover
-    """Run the claim loop until stopped. Reused by bot.py for inline drain."""
+    """Run the claim loop until stopped. Reused by bot.py for inline drain.
+
+    One event loop and one Pyrogram client for the whole run: the drain
+    thread has no implicit loop, and reconnecting per file would burn the
+    catch-up on handshakes.
+    """
     import tg_downloader
 
     def _log(msg: str) -> None:
         print(f"[drain] {msg}", flush=True)
 
+    worker_loop = asyncio.new_event_loop()
+    client = tg_downloader.user_client("drainer")
+
     async def _fetch(job: Dict[str, Any], dest: str) -> Dict[str, Any]:
-        client = tg_downloader.user_client("drainer")
-        async with client:
-            chat_id, _, msg_id = (job.get("item_ref") or "0:0:0").partition(":")
-            msg = await client.get_messages(int(chat_id or 0), int(msg_id or 0))
-            return await tg_downloader.download_media_fast(client, msg, dest, log=_log)
+        if not getattr(client, "connected", False):
+            await client.start()
+        chat_id, _, msg_id = (job.get("item_ref") or "0:0:0").partition(":")
+        msg = await client.get_messages(int(chat_id or 0), int(msg_id or 0))
+        return await tg_downloader.download_media_fast(client, msg, dest, log=_log)
 
     worker_id = f"{db_dump.host_tag()}_{os.getpid()}"
-    run_forever(Processor(fetcher=lambda job, dest: _fetch(job, dest), log=_log),
-                worker_id=worker_id, max_batches=max_batches)
+    try:
+        run_forever(
+            Processor(
+                fetcher=lambda job, dest: worker_loop.run_until_complete(_fetch(job, dest)),
+                log=_log,
+            ),
+            worker_id=worker_id,
+            max_batches=max_batches,
+        )
+    finally:
+        try:
+            worker_loop.run_until_complete(client.disconnect())
+        except BaseException:
+            pass
+        worker_loop.close()
 
 
 def main() -> None:  # pragma: no cover - worker entrypoint
