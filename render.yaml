@@ -1,51 +1,50 @@
+# Render Blueprint — one-click infrastructure for the ULP bot.
+# Dashboard → New → Blueprint → pick this repo. Fill the sync:false secrets.
 services:
-  - type: worker
+  - type: web
     name: ulp-bot
     runtime: docker
-    plan: 12c-96g
-    region: frankfurt
+    plan: starter          # free web services sleep; a bot must stay awake
+    region: oregon
     dockerfilePath: ./Dockerfile
-    dockerCommand: python -u bot.py
+    healthCheckPath: /healthz
     autoDeploy: true
+    disk:
+      name: ulp-data
+      mountPath: /data
+      sizeGB: 1
     envVars:
-      # secrets -- enter in the dashboard, never in the repo
-      - key: BOT_TOKEN
-        sync: false
-      - key: API_ID
-        sync: false
-      - key: API_HASH
-        sync: false
-      - key: USER_SESSION
+      - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: OWNER_ID
         sync: false
-      - key: FORWARD_BOT_USERNAME
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: TELEGRAM_API_HASH
         sync: false
       - key: LTC_ADDRESS
         sync: false
       - key: BLOCKCYPHER_TOKEN
         sync: false
-      # dashboard already carries these (legacy names, values unchanged)
-      - key: TELEGRAM_API_ID
+      - key: DATABASE_URL
         sync: false
-      - key: TELEGRAM_API_HASH
-        sync: false
-      - key: TELEGRAM_USER_SESSION
-        sync: false
-      - key: TELEGRAM_BOT_TOKEN
-        sync: false
-      # paths pinned to the persistent disk
-      - key: COMBO_DB_PATH
-        value: /data/combo_db.sqlite
+      - key: ULP_DB_PATH
+        value: /data/ulp.db
       - key: KEYS_DB_PATH
-        value: /data/keys.db
+        value: /data/ulp.db
+      - key: ADDR_CONFIG_PATH
+        value: /data/addr_config.json
       - key: BOT_STATE_PATH
         value: /data/bot_state.pkl
-      - key: MAX_EXTRACT_BYTES
-        value: "8589934592"
-      - key: INLINE_DRAIN
-        value: "1"
-    disk:
-      name: ulp-bot-data
-      mountPath: /data
-      sizeGB: 1000
+      - key: SNIPER_CONCURRENCY
+        value: "24"
+      - key: SNIPER_DOMAIN_CONCURRENCY
+        value: "6"
+      - key: SNIPER_TIMEOUT
+        value: "12"
+      - key: SNIPER_CACHE_TTL
+        value: "86400"
+      - key: FREE_CONCURRENCY
+        value: "2"
+      - key: PORT
+        value: "8080"

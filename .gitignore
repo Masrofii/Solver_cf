@@ -6,11 +6,12 @@ keys.db
 keys.db-wal
 keys.db-shm
 keys_db.json.imported
-addr_config.json
-ulp_dump/
 /tmp/
 *.pkl
 .env
-combo_db.sqlite
-combo_db.sqlite-wal
-combo_db.sqlite-shm
+
+data/
+*.db
+*.db-shm
+*.sqlite
+addr_config.json

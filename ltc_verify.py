@@ -1,179 +1,260 @@
-"""ltc_verify.py -- Litecoin (and friends) on-chain verification.
+"""ltc_verify.py — on-chain LTC payment verification for shop auto-confirm.
 
-Two halves:
+Uses the free, key-less litecoinspace.org API (mempool.space-compatible):
+  GET /api/tx/{txid}          → vout list + status{confirmed, block_height,
+                                block_time}
+  GET /api/blocks/tip/height  → current tip, for counting confirmations
 
-  * address decoding   -- pure hashlib, no network, no deps
-  * transaction lookup -- one read-only GET to BlockCypher when
-    BLOCKCYPHER_TOKEN is set; without a token we say "cannot verify" instead of
-    pretending.  Never trust a client-supplied "I paid".
-
-This module never moves funds.  It only reads.
+Design rules:
+- Explorer/network failures are RETRYABLE (reason "explorer_error"), never a
+  negative verdict — a buyer's valid payment must never be rejected because
+  a public explorer hiccuped.
+- Amount match is EXACT equality against the order's unique satoshi amount —
+  not >=. An old or unrelated larger deposit to the shared receive address
+  must never satisfy a new order.
+- Confirmed txs are time-bound to the order (block_time >= order creation,
+  300 s skew allowance) so a historical tx that happens to match the exact
+  amount can't be replayed. 0-conf txs have no block_time; the confirmation
+  job applies the time check when it re-verifies the confirmed tx.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import time
-import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+import asyncio
 
-TOKEN = os.environ.get("BLOCKCYPHER_TOKEN", "")
-CONFIRMATIONS = int(os.environ.get("LTC_CONFIRMATIONS", "1"))
-LTC_DUST = 0.00000546
+import aiohttp
 
-B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-B58_INDEX = {c: i for i, c in enumerate(B58)}
-
-# version byte -> (chain, kind)
-VERSIONS = {
-    0x30: ("litecoin", "p2pkh"),   # L...
-    0x32: ("litecoin", "p2sh"),    # M...
-    0x00: ("bitcoin", "p2pkh"),    # 1...
-    0x05: ("bitcoin", "p2sh"),     # 3...
-}
+_API = "https://litecoinspace.org/api"
+_TO = aiohttp.ClientTimeout(total=12, connect=6)
 
 
-def _sha256(b: bytes) -> bytes:
-    return hashlib.sha256(b).digest()
+async def _get_json(sess: aiohttp.ClientSession, url: str):
+    """(parsed_json, status) — parsed_json is None on any non-200."""
+    async with sess.get(url, timeout=_TO) as r:
+        if r.status != 200:
+            return None, r.status
+        return await r.json(content_type=None), 200
 
 
-def b58decode(s: str) -> bytes:
-    n = 0
-    for ch in s:
-        if ch not in B58_INDEX:
-            raise ValueError("bad base58 character")
-        n = n * 58 + B58_INDEX[ch]
-    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
-    pad = len(s) - len(s.lstrip("1"))
-    return b"\x00" * pad + raw
+async def verify_tx(txid: str, address: str, expect_sat: int,
+                    min_ts: float = 0, max_ts: float = 0) -> dict:
+    """Check that `txid` pays EXACTLY `expect_sat` litoshis to `address` and
+    (when confirmed) was mined at/after `min_ts` (unix seconds) and, when
+    `max_ts` is set, no later than the invoice deadline (stale-quote guard —
+    a payment sent after expiry must not auto-settle an outdated price).
 
-
-def decode_address(addr: str) -> Dict[str, Any]:
-    """-> {ok, chain, kind, version, payload, reason}"""
-    addr = (addr or "").strip()
-    if not 26 <= len(addr) <= 36:
-        return {"ok": False, "reason": "bad length"}
-    try:
-        raw = b58decode(addr)
-    except ValueError as exc:
-        return {"ok": False, "reason": str(exc)}
-    if len(raw) != 25:
-        return {"ok": False, "reason": "bad payload length"}
-    body, checksum = raw[:-4], raw[-4:]
-    if _sha256(_sha256(body))[:4] != checksum:
-        return {"ok": False, "reason": "bad checksum"}
-    version = body[0]
-    chain, kind = VERSIONS.get(version, (None, None))
-    if chain is None:
-        if version == 0x05:
-            chain, kind = "bitcoin", "p2sh"
-        else:
-            return {"ok": False, "reason": f"unsupported version 0x{version:02x}"}
-    return {"ok": True, "chain": chain, "kind": kind, "version": version,
-            "payload": body[1:].hex()}
-
-
-def address_ok(addr: str, chain: str = "litecoin") -> bool:
-    info = decode_address(addr)
-    return bool(info.get("ok")) and info.get("chain") == chain
-
-
-# --------------------------------------------------------------------------- #
-# chain lookup
-# --------------------------------------------------------------------------- #
-
-CHAINS = {
-    "litecoin": ("LTC", "https://api.blockcypher.com/v1/ltc/main"),
-    "bitcoin": ("BTC", "https://api.blockcypher.com/v1/btc/main"),
-    "ethereum": ("ETH", "https://api.blockcypher.com/v1/eth/main"),
-    "dash": ("DASH", "https://api.blockcypher.com/v1/dash/main"),
-    "doge": ("DOGE", "https://api.blockcypher.com/v1/doge/main"),
-}
-
-
-class VerifyUnavailable(RuntimeError):
-    pass
-
-
-def _get(url: str, timeout: float = 10.0) -> Dict[str, Any]:
-    req = urllib.request.Request(url, headers={"User-Agent": "ulp-bot/1.0"}, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        return json.loads(resp.read(200000).decode("utf-8", "ignore") or "{}")
-
-
-def tx_url(chain: str, txid: str) -> str:
-    if chain not in CHAINS:
-        raise VerifyUnavailable(f"unsupported chain {chain}")
-    base = CHAINS[chain][1]
-    url = f"{base}/txs/{txid}"
-    if TOKEN:
-        url += f"?token={TOKEN}"
-    return url
-
-
-def fetch_tx(chain: str, txid: str, timeout: float = 10.0) -> Dict[str, Any]:
-    if not TOKEN:
-        raise VerifyUnavailable("BLOCKCYPHER_TOKEN not set")
-    if not txid or len(txid) < 32:
-        raise ValueError("bad txid")
-    return _get(tx_url(chain, txid), timeout=timeout)
-
-
-def check_payment(
-    txid: str,
-    address: str,
-    amount: float,
-    chain: str = "litecoin",
-    required_conf: Optional[int] = None,
-    timeout: float = 10.0,
-) -> Dict[str, Any]:
-    """Does `txid` pay at least `amount` to `address` with enough confs?
-
-    Returns {ok, status, confirmations, received, reason}.  status is one of
-    confirmed / pending / wrong-amount / wrong-address / not-found / unavailable.
+    Returns {"ok": bool, "sat": int, "confs": int, "reason": str} where
+    reason is one of:
+      ok              — exact amount, ≥1 confirmation, time checks passed
+      unconfirmed     — exact amount but 0 confirmations (settle at next block)
+      not_found       — tx not on the network (yet) — retryable
+      amount_mismatch — pays a different amount to our address
+      too_old         — confirmed BEFORE the order was created (replay attempt)
+      too_late        — confirmed AFTER the invoice deadline (stale quote)
+      explorer_error  — explorer/network failure — retryable, never a verdict
     """
-    required_conf = CONFIRMATIONS if required_conf is None else required_conf
     try:
-        tx = fetch_tx(chain, txid, timeout=timeout)
-    except VerifyUnavailable as exc:
-        return {"ok": False, "status": "unavailable", "confirmations": 0,
-                "received": 0.0, "reason": str(exc)}
-    except Exception as exc:
-        return {"ok": False, "status": "not-found", "confirmations": 0,
-                "received": 0.0, "reason": str(exc)[:120]}
+        async with aiohttp.ClientSession() as sess:
+            tx, st = await _get_json(sess, f"{_API}/tx/{txid}")
+            if tx is None:
+                return {"ok": False, "sat": 0, "confs": 0,
+                        "reason": "not_found" if st == 404 else "explorer_error"}
+            sat = 0
+            for vout in tx.get("vout") or []:
+                if vout.get("scriptpubkey_address") == address:
+                    sat += int(vout.get("value") or 0)
+            confs = 0
+            block_time = 0
+            stat = tx.get("status") or {}
+            if stat.get("confirmed") and stat.get("block_height"):
+                tip, _ = await _get_json(sess, f"{_API}/blocks/tip/height")
+                confs = max(0, tip - int(stat["block_height"]) + 1) \
+                    if isinstance(tip, int) else 1
+                try:
+                    block_time = int(stat.get("block_time") or 0)
+                except (TypeError, ValueError):
+                    block_time = 0
+            if sat != expect_sat:
+                return {"ok": False, "sat": sat, "confs": confs,
+                        "reason": "amount_mismatch"}
+            if confs >= 1 and min_ts and (not block_time
+                                          or block_time < min_ts - 300):
+                # Confirmed but predates the order (or its timestamp is
+                # missing) — historical-tx replay attempt.
+                return {"ok": False, "sat": sat, "confs": confs,
+                        "reason": "too_old"}
+            if confs >= 1 and max_ts and block_time \
+                    and block_time > max_ts:
+                # Paid AFTER the invoice deadline — quote is stale; manual
+                # review only, never auto-settle.
+                return {"ok": False, "sat": sat, "confs": confs,
+                        "reason": "too_late"}
+            if confs < 1:
+                return {"ok": False, "sat": sat, "confs": 0,
+                        "reason": "unconfirmed"}
+            return {"ok": True, "sat": sat, "confs": confs, "reason": "ok"}
+    except (asyncio.TimeoutError, aiohttp.ClientError, ValueError,
+            KeyError, TypeError):
+        return {"ok": False, "sat": 0, "confs": 0, "reason": "explorer_error"}
 
-    conf = int(tx.get("confirmations") or 0)
-    total = 0.0
-    matched = False
-    for out in tx.get("outputs") or []:
-        addrs = out.get("addresses") or []
-        if address in addrs:
-            matched = True
-            total += int(out.get("value") or 0) / 1e8
-    if not matched:
-        return {"ok": False, "status": "wrong-address", "confirmations": conf,
-                "received": 0.0, "reason": "tx does not pay this invoice address"}
-    if total + 1e-12 < float(amount):
-        return {"ok": False, "status": "wrong-amount", "confirmations": conf,
-                "received": round(total, 8), "reason": f"needs {amount}"}
-    if conf < required_conf:
-        return {"ok": False, "status": "pending", "confirmations": conf,
-                "received": round(total, 8),
-                "reason": f"{conf}/{required_conf} confirmations"}
-    return {"ok": True, "status": "confirmed", "confirmations": conf,
-            "received": round(total, 8), "reason": f"{conf}/{required_conf} confirmations"}
+
+# ── Address scan (invoice auto-detection) ────────────────────────────────────
+# The buyer never has to send a TXID: the watch job polls the deposit
+# address's recent outputs and matches them to open invoices by EXACT amount
+# + receive-time. BlockCypher is keyless (~200 req/h free, ~75 s poll ≪ cap);
+# an optional BLOCKCYPHER_TOKEN env raises the limits. litecoinspace's
+# /address endpoints hang from some egress IPs, so they are NOT used here —
+# per-tx verification above still uses litecoinspace.
+
+_BC = "https://api.blockcypher.com/v1/ltc/main"
 
 
-def chain_health(chain: str = "litecoin", timeout: float = 8.0) -> Dict[str, Any]:
-    base = CHAINS.get(chain, (None, None))[1]
-    if not base:
-        return {"ok": False, "reason": "unknown chain"}
-    if not TOKEN:
-        return {"ok": False, "reason": "verification disabled (no token)"}
+def _iso_to_epoch(s: str) -> float:
+    """BlockCypher ISO-8601 (with tz) → unix seconds; 0.0 on parse failure."""
     try:
-        data = _get(base, timeout=timeout)
-    except Exception as exc:
-        return {"ok": False, "reason": str(exc)[:120]}
-    return {"ok": True, "height": data.get("height"), "time": data.get("time")}
+        from datetime import datetime as _dt, timezone as _tz
+        return _dt.fromisoformat(s.replace("Z", "+00:00")) \
+                 .astimezone(_tz.utc).timestamp()
+    except Exception:
+        return 0.0
+
+
+async def _scan_blockcypher(address: str, min_ts: float, limit: int) -> dict:
+    """Recent outputs paying `address`, newest first, both unconfirmed and
+    confirmed. Returns {"ok": bool, "txs": [{txid, sat, confs, ts}]} — ok is
+    False on ANY explorer/network failure (caller just retries next tick;
+    scanning must never produce a negative verdict). `min_ts` (unix seconds,
+    300 s skew applied) filters out outputs received before the oldest open
+    invoice so historical deposits can't be matched to new orders.
+    """
+    import os
+    url = f"{_BC}/addrs/{address}?limit={int(limit)}"
+    tok = os.environ.get("BLOCKCYPHER_TOKEN", "").strip()
+    if tok:
+        url += f"&token={tok}"
+    try:
+        async with aiohttp.ClientSession() as sess:
+            data, st = await _get_json(sess, url)
+            if not isinstance(data, dict):
+                return {"ok": False, "txs": []}
+            out = []
+            for ref in (data.get("unconfirmed_txrefs") or []) + \
+                       (data.get("txrefs") or []):
+                if ref.get("tx_input_n", -1) >= 0:
+                    continue                  # spend FROM the address, skip
+                # Confirmed refs carry "confirmed" (block time); unconfirmed
+                # carry "received" (mempool first-seen). NO parseable time →
+                # excluded when a time floor is set: the anti-replay time
+                # gate must fail closed, never silently pass.
+                ts = _iso_to_epoch(ref.get("received")
+                                   or ref.get("confirmed") or "")
+                if min_ts and (not ts or ts < min_ts - 300):
+                    continue                  # predates the open invoices
+                try:
+                    out.append({
+                        "txid":  str(ref["tx_hash"]).lower(),
+                        "sat":   int(ref["value"]),
+                        "confs": int(ref.get("confirmations") or 0),
+                        "ts":    ts,
+                    })
+                except (KeyError, TypeError, ValueError):
+                    continue
+            return {"ok": True, "txs": out}
+    except (asyncio.TimeoutError, aiohttp.ClientError):
+        return {"ok": False, "txs": []}
+
+
+# ── Fallback scan sources (tried in order when the primary fails) ────────────
+# 2. litecoinspace /address/txs — mempool.space-style, full tx objects.
+#    HANGS from some egress IPs (hence not primary); the shared 12 s timeout
+#    bounds the attempt. Unconfirmed txs carry no receive time here →
+#    excluded (fail closed) until confirmed (~1 block later).
+# 3. SoChain get_tx_received — keyless; float values rounded to litoshis.
+_SOCHAIN = "https://sochain.com/api/v2"
+
+
+async def _scan_litecoinspace(address: str, min_ts: float,
+                              limit: int) -> dict:
+    try:
+        async with aiohttp.ClientSession() as sess:
+            txs, st = await _get_json(sess, f"{_API}/address/{address}/txs")
+            if not isinstance(txs, list):
+                return {"ok": False, "txs": []}
+            out = []
+            tip = None
+            for tx in txs[:int(limit)]:
+                stat = tx.get("status") or {}
+                if not stat.get("confirmed"):
+                    # This API gives unconfirmed txs NO receive time, so we
+                    # can neither match them nor safely ignore them: report
+                    # the scan INCONCLUSIVE so the dispatcher falls through
+                    # to a source with mempool times — or fails closed, in
+                    # which case the watch job suppresses expiry this tick.
+                    # Never hide a possibly-on-time payment behind an
+                    # "ok" scan that silently dropped it.
+                    return {"ok": False, "txs": []}
+                try:
+                    ts = float(stat["block_time"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if min_ts and ts < min_ts - 300:
+                    continue
+                sat = sum(int(v.get("value") or 0)
+                          for v in tx.get("vout") or []
+                          if v.get("scriptpubkey_address") == address)
+                if sat <= 0:
+                    continue
+                if tip is None:
+                    tip, _ = await _get_json(sess,
+                                             f"{_API}/blocks/tip/height")
+                confs = max(0, tip - int(stat["block_height"]) + 1) \
+                    if isinstance(tip, int) and stat.get("block_height") \
+                    else 1
+                out.append({"txid": str(tx["txid"]).lower(), "sat": sat,
+                            "confs": confs, "ts": ts})
+            return {"ok": True, "txs": out}
+    except (asyncio.TimeoutError, aiohttp.ClientError, KeyError,
+            TypeError, ValueError):
+        return {"ok": False, "txs": []}
+
+
+async def _scan_sochain(address: str, min_ts: float, limit: int) -> dict:
+    try:
+        async with aiohttp.ClientSession() as sess:
+            data, st = await _get_json(
+                sess, f"{_SOCHAIN}/get_tx_received/LTC/{address}")
+            if not isinstance(data, dict) or data.get("status") != "success":
+                return {"ok": False, "txs": []}
+            out = []
+            for t in ((data.get("data") or {}).get("txs") or [])[:int(limit)]:
+                try:
+                    ts    = float(t["time"])          # unix receive time
+                    sat   = int(round(float(t["value"]) * 1e8))
+                    txid  = str(t["txid"]).lower()
+                    confs = int(t.get("confirmations") or 0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if sat <= 0 or (min_ts and ts < min_ts - 300):
+                    continue
+                out.append({"txid": txid, "sat": sat, "confs": confs,
+                            "ts": ts})
+            return {"ok": True, "txs": out}
+    except (asyncio.TimeoutError, aiohttp.ClientError, KeyError,
+            TypeError, ValueError):
+        return {"ok": False, "txs": []}
+
+
+async def scan_address(address: str, min_ts: float, limit: int = 15) -> dict:
+    """Recent outputs paying `address`, newest first. Returns
+    {"ok": bool, "txs": [{txid, sat, confs, ts}]} from the FIRST source that
+    answers (BlockCypher → litecoinspace → SoChain); ok False only when every
+    source failed (caller retries next tick — scanning never produces a
+    negative verdict). `min_ts` (unix seconds, 300 s skew applied) filters out
+    outputs received before the oldest open invoice so historical deposits
+    can't be matched to new orders.
+    """
+    for fn in (_scan_blockcypher, _scan_litecoinspace, _scan_sochain):
+        r = await fn(address, min_ts, limit)
+        if r["ok"]:
+            return r
+    return {"ok": False, "txs": []}

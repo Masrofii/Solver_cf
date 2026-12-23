@@ -1,129 +1,88 @@
-# ulp-bot
+# ULP Bot — final build
 
-Telegram bot service that ingests ULP files (`URL:username:password` lines) and
-archives from chats and links, de-duplicates them into a single SQLite file, and
-serves search, key extraction and API-token verification to subscribers.
+Telegram bot that turns `.txt` / archive / direct-link dumps into clean
+`login:pass` combos, sells VIP access (LTC), and — new in this build — runs a
+**Smart Sniper** that verifies extracted combos against each site's login form.
 
-Python 3.11 · python-telegram-bot v21 (polling, no webhooks) · Pyrogram for
-user-session downloads · one SQLite file as the source of truth.
+## What's in this build
 
-## Setup
-
-```bash
-pip install -r requirements.txt
-cp .env.example .env        # then fill in your own values
-python setup_session.py     # once, to create the Pyrogram USER_SESSION
-python bot.py               # starts polling
-```
-
-`USER_SESSION` belongs to the account that downloads files. Create it once; the
-string it prints goes into `.env`. `setup_session.py` verifies the session before
-saving it.
-
-## Running the queue workers
-
-`bot.py` only serves commands. Ingestion is done by worker processes that claim
-jobs from the SQLite queue, so they can run next to the bot or on another box
-sharing the same file:
-
-```bash
-python drain_queue.py        # pull batches, download, parse, ingest
-python forward_drain.py      # fast path: copy files to FORWARD_BOT_USERNAME
-```
-
-`forward_drain.py` is the bandwidth-free path: instead of pulling the file, it
-copies it to a receiver account, which does the pulling. Rows that cannot be
-forwarded go back to `queued` so `drain_queue.py` picks them up, and park as
-`failed` after 3 attempts so a permanently broken file cannot loop forever.
-
-**Single-worker deploys:** set `INLINE_DRAIN=1` and `bot.py` starts the claim
-loop in a background thread — one process serves commands and ingests. `render.yaml`
-already sets it. If you scale the drain out to its own box, drop that var and run
-`python drain_queue.py` there; extra workers are harmless either way because
-claims are transactional.
-
-`downloader.py` (HTTP link pool) and `ulp_dump.py` (dump ULP paths into the DB)
-are libraries called by the bot and the drain worker, not standalone entrypoints.
-
-All workers are safe to run in parallel and safe to kill — claims are
-transactional and stale claims are reclaimed after 900 s without duplicating work.
-If `USER_SESSION` is set, workers use that in-memory string session (nothing is
-written to disk, so an ephemeral worker restarts without re-auth).
-
-## Modules
-
-| File | Role |
+| Piece | What it does |
 | --- | --- |
-| `bot.py` | PTB application: every command, callbacks, file handling, polling loop |
-| `combo.py` | Pure parse engine, zero I/O: iterate ULP lines, keyword/domain filter, format combos |
-| `db_dump.py` | SQLite layer: WAL + PRAGMAs, combos, claim-based queue, check cache, search/count |
-| `checkers.py` | `classify()` (36 structural types + wallets + webhooks + IP:port) and `run_checks()` live engine |
-| `tg_downloader.py` | Pyrogram `download_media_fast`: pre-allocated file, chunked `upload.GetFile`, adaptive concurrency |
-| `downloader.py` | HTTP/HTTPS link pool, 8 workers, 3 retries, resumable state dir |
-| `archiver.py` | Unpack zip/rar/7z up to `MAX_EXTRACT_BYTES` |
-| `extractor.py`, `logparser.py` | ULP and stealer-log parsing |
-| `keys.py` | Access control: `is_admin`, `is_authorised`, licenses, gifts, redeem |
-| `plans.py` | VIP plans + crypto invoices |
-| `ltc_verify.py`, `ltcpay.py` | Litecoin-first on-chain verification |
-| `drain_queue.py` | Claim-loop worker, adaptive 12/8/6/3 workers per batch |
-| `forward_drain.py` | Forward queued files instead of downloading them |
-| `ulp_dump.py` | Dump ULP paths into the DB |
-| `setup_session.py` | One-off Pyrogram session create/verify |
-| `emojis.py` | Shared emoji constants |
+| **Premium emoji bank** (`emojis.py`) | All UI glyphs come from the verified **NexaMod** custom-emoji bank (45 ids read back with `getCustomEmojiStickers`) plus the earlier verified ids for glyphs the bank doesn't carry. `send_html()` falls back to plain glyphs if Telegram ever rejects an id. |
+| **Smart Sniper** (`sniper.py`) | Finds the real login form on a site (GET → parse `<form>` with a password field → fall back to common login paths), learns field names + hidden CSRF tokens per domain, scores verdicts (redirect / session cookie / success-fail wording), caches verdicts 24 h, halves per-domain concurrency on 429/403/503 and pauses a domain that answers every combo with the same page (captcha/WAF). |
+| **Login** (`/login`, `/logout`, start-menu button) | Any user can link their own Telegram account (phone → code → 2FA). The MTProto session is stored in the DB and used to speed up large-file downloads. |
+| **Smart Data Base** (`smartdb.py`) | One SQLite file with WAL, `synchronous=NORMAL`, 60 s busy timeout, 4 GB mmap, 64 MB page cache. Tables: keys/orders (existing), `check_cache`, `sniper_hits`, `domain_profiles`, `user_sessions`, `snipe_jobs`, `kv`. |
+| **Render-ready** | `Dockerfile` (python 3.11-slim + unrar/7z), `health.py` (binds `$PORT` for Render's health check), `render.yaml` blueprint, `deploy_render.py` agent script, `DEPLOY_RENDER.md`. |
 
 ## Commands
 
-**Free / menu** — `/start`, `/menu`, `/help`, `/login`, `/id`, `/cancel`
+```
+/start          welcome + status (has a Login button)
+/help           help
+/combo_mode     output format
+/logs_ulp       full ULP lines from stealer/log zips
+/coupons        promo/coupon codes only
+/batch url1 ; url2   batch download links
+/batchfiles     collect many Telegram files, then /done
+/snipe [domain] Smart Sniper over the loaded file  (VIP)
+/login [phone]  link your Telegram account
+/logout         unlink your Telegram session
+/cancel         stop the current job
+/plans /status  VIP plans / account status
+/admin /give /revoke /ban /unban /lock /unlock /broadcast   (admin)
+```
 
-**Ingest** — `/batch url1 ; url2 ; …`, `/batchfiles … /done`, `/dumps`,
-`/dumped N`, `/snipe`, `/logs_ulp`, `/coupons` · admin fast paths `/dumpdb`,
-`/forwardump`
+### Smart Sniper flow in the bot
 
-**Extract** — `/combo <kw>`, `/combo_mode`, `/keys`, `/apikeys`, `/ipports`
+1. Send a `.txt` / archive / link → extract → the domain menu has a
+   **🎯 Smart Sniper** button.
+2. Pick a domain (or "All loaded lines" when the lines carry URLs).
+3. Live progress card: checked / hits / fails / cached.
+4. Hits are saved to `sniper_hits` and sent back as `snipe_<domain>_hits.txt`.
 
-**Check** — `/checktoken <value>`, `/checkall`, `/checkstats`
+VIP-only (same gate as batch downloads). A combo without any URL needs the
+domain chosen from the menu (or `/snipe <domain>`); `android://` ULP lines are
+skipped.
 
-**Pay** — `/plans`, `/buy`, `/status`
+## Environment
 
-**Admin** — `/admin`, `/give`, `/revoke`, `/ban`, `/unban`, `/lock`, `/unlock`,
-`/broadcast`
+See `.env.example`. Minimum:
 
-Gated features all pass through one chain: `_access_gate(uid)` →
-`is_authorised(uid)` → show plans if not. A new command cannot bypass it.
+```
+TELEGRAM_BOT_TOKEN=...
+OWNER_ID=...
+ULP_DB_PATH=/data/ulp.db
+KEYS_DB_PATH=/data/ulp.db
+TELEGRAM_API_ID=...
+TELEGRAM_API_HASH=...
+LTC_ADDRESS=ltc...
+BLOCKCYPHER_TOKEN=...
+```
 
-## Configuration
+Sniper tuning: `SNIPER_CONCURRENCY` (24), `SNIPER_DOMAIN_CONCURRENCY` (6),
+`SNIPER_TIMEOUT` (12 s), `SNIPER_CACHE_TTL` (86400), `SNIPER_MAX_TARGETS` (2000).
 
-All tunables come from the environment — nothing secret is hardcoded. See
-`.env.example` for the full list: `BOT_TOKEN`, `API_ID`/`API_HASH`,
-`USER_SESSION`, `FORWARD_BOT_USERNAME`, `COMBO_DB_PATH`, `KEYS_DB_PATH`,
-`MAX_EXTRACT_BYTES`, `DOWNLOAD_WORKERS`, `DOWNLOAD_RETRIES`, `FREE_CONCURRENCY`,
-`OWNER_ID`, `LTC_ADDRESS` (+ optional alt coins), `LTC_CONFIRMATIONS`,
-`INVOICE_TTL_SECONDS`, `BLOCKCYPHER_TOKEN`, `BOT_STATE_PATH`.
+## Run locally
 
-Deploying to Render: `render.yaml` describes a single background worker with a
-persistent disk mounted at `/var/data` (the SQLite files and bot state live
-there). Secret env vars are marked `sync: false`, so you enter them in the
-dashboard once and they are never written into the repo.
+```bash
+pip install -r requirements.txt
+export TELEGRAM_BOT_TOKEN=...
+export ULP_DB_PATH=./data/ulp.db KEYS_DB_PATH=./data/ulp.db
+python -u bot.py
+```
 
-## Security posture
+## Deploy to Render
 
-- Check results are stored **hashed** (sha256 of `type:value`); cleartext only
-  ever lives in the user's own lines and in result files returned to that user.
-- Webhook URLs are classified structurally and **never pinged**.
-- Probes are read-only, capped at 500 calls per run, 8 concurrent per domain,
-  10 s timeout, no retries. A 404 or connection error marks the host dead for
-  that run and the rest report `unknown (provider unreachable)`.
-- No site-login or credential validators — API probes only.
+See **DEPLOY_RENDER.md** — one-click Blueprint (`render.yaml`) or the API
+agent (`deploy_render.py`).
 
 ## Tests
 
 ```bash
-python -m py_compile *.py
-python -m unittest discover -s tests -p 'test_*.py' -v
+python3 -m unittest discover -s tests -v
 ```
 
-40 tests covering the classifier matrix (36 types, collision guards, JWT/Discord/
-wallet rules), the live engine (call caps, per-domain limit, timeout, cache
-round-trip, `check_stats`), the claim queue (crash mid-batch, stale reclaim, one
-transaction for done+ingest), the forward fast path (copy-only, requeue then park)
-and the key gate (single chain, atomic redeem).
+Covers: DB pragmas, cache TTL, hit dedupe, profiles, sessions, ULP line
+parsing (incl. `host:port:login:pass`), form parsing, verdict scoring, the
+sniper running end-to-end against a local mock login server (hit + fail +
+learned form + cache skips network), and the premium emoji bank.

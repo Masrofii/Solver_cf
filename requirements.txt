@@ -1,6 +1,8 @@
-python-telegram-bot==21.11.1
+python-telegram-bot[rate-limiter]==21.6
 pyrogram==2.0.106
 TgCrypto==1.2.5
-# archiver.py falls back to these if the unrar / 7z CLIs are absent
+aiohttp>=3.9
 rarfile>=4.2
 py7zr>=0.21
+qrcode[pil]>=7.4
+psycopg2-binary>=2.9

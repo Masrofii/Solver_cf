@@ -1,0 +1,15 @@
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+tests/
+output/
+.env
+.bot_state.pkl
+bot_state.pkl
