@@ -1342,7 +1342,26 @@ async def _handle_login_code(update: Update, text: str):
         await _finish_login(update, uid, tmp)
     except Exception as exc:
         err = str(exc)
-        if "SESSION_PASSWORD_NEEDED" in err or "PASSWORD_NEEDED" in err:
+        if "PHONE_CODE_EXPIRED" in err or "PHONE_CODE_INVALID" in err:
+            # Code expired / stale (took too long, or a re-sent /login issued a
+            # new code and invalidated this one) — request a fresh code instead
+            # of killing the flow.
+            try:
+                sent = await tmp.send_code(phone)
+                state["phone_code_hash"] = sent.phone_code_hash
+            except Exception as exc2:
+                await update.message.reply_text(
+                    f"Could not resend the code: {exc2}\nTry /login again.")
+                try:
+                    await tmp.disconnect()
+                except Exception:
+                    pass
+                _login_pending.pop(uid, None)
+                return True
+            await reply_html(update.message,
+                f"{e('no')} That code expired — I sent you a fresh one.\n"
+                f"{e('ok')} Send me the new code you just received.")
+        elif "SESSION_PASSWORD_NEEDED" in err or "PASSWORD_NEEDED" in err:
             state["step"] = "wait_password"
             await reply_html(update.message,
                 f"{e('lock')} <b>Two-step verification is on.</b>\n"
