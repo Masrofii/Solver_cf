@@ -1398,11 +1398,16 @@ async def auto_hunt_run(bot) -> None:
         return
     pattern = os.environ.get("HUNT_PATTERN", "ulp")
     limit_chats = int(os.environ.get("HUNT_AUTO_CHATS", "30"))
+    limit_msgs = int(os.environ.get("HUNT_AUTO_MSGS", "30"))
     max_files = int(os.environ.get("HUNT_AUTO_MAX_FILES", "5"))
     max_mb = int(os.environ.get("HUNT_AUTO_MAX_MB", "4096"))
 
     try:
-        hits = await ulp_hunt.scan_all(client, pattern, limit_chats=limit_chats)
+        # cheap 'lazy' pass: only the LAST limit_msgs messages per chat,
+        # not a full document search (owner spec: "last 30 msgs")
+        hits = await ulp_hunt.scan_recent(
+            client, limit_chats=limit_chats, limit_msgs=limit_msgs,
+            pattern=pattern)
     except Exception as exc:
         logger.warning("auto-hunt scan failed: %s", exc)
         return

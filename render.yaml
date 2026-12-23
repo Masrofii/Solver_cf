@@ -67,6 +67,8 @@ services:
         value: "4363569216"
       - key: HUNT_AUTO_CHATS
         value: "30"
+      - key: HUNT_AUTO_MSGS
+        value: "30"
       - key: HUNT_AUTO_INTERVAL
         value: "3600"
       - key: HUNT_AUTO_MAX_FILES

@@ -13,6 +13,8 @@ Caps (env, flood safety):
   HUNT_SCAN_BATCH         chats searched in parallel (default 8)
   HUNT_EXTRA_CHATS        comma-separated chat refs always included
                           (default: owner's main ULP channel)
+  HUNT_AUTO_MSGS          last-N-messages window for the hourly auto-hunt
+                          (default 30 — the cheap 'lazy' mode)
 """
 
 import asyncio
@@ -37,6 +39,10 @@ def _cap_docs() -> int:
 
 def _cap_batch() -> int:
     return int(os.environ.get("HUNT_SCAN_BATCH", "8"))
+
+
+def _cap_auto_msgs() -> int:
+    return int(os.environ.get("HUNT_AUTO_MSGS", "30"))
 
 
 def extra_chats() -> list[str]:
@@ -282,6 +288,98 @@ async def scan_all(client, pattern: str = "ulp",
         groups.append(await scan_extras(client, refs, pattern, limit_docs,
                                         doc_filter))
     return merge_hits(*groups)
+
+
+async def _recent_hits(client, cid, title: str, msgs: int,
+                       pattern: str) -> list[dict]:
+    """Last-N-messages check for ONE chat id (get_chat_history + local
+    filter — cheaper than a full document search; the lazy hourly mode)."""
+    try:
+        ms = await client.get_chat_history(cid, limit=msgs)
+    except Exception as exc:
+        logger.debug("hunt: recent chat %s (%s) skipped: %s", cid, title, exc)
+        return []
+    out: list[dict] = []
+    for m in ms:
+        doc = getattr(m, "document", None)
+        if doc is None:
+            continue
+        if not match_name(getattr(doc, "file_name", ""), pattern):
+            continue
+        d = m.date
+        date_ts = d.timestamp() if hasattr(d, "timestamp") else d
+        out.append({
+            "chat_id": cid,
+            "chat_title": title,
+            "msg_id": m.id,
+            "name": getattr(doc, "file_name", ""),
+            "size": int(getattr(doc, "file_size", 0) or 0),
+            "date_ts": date_ts,
+        })
+    return out
+
+
+async def _recent_hits_ref(client, ref: str, msgs: int, pattern: str):
+    """Last-N-messages check for a pinned extra channel ref."""
+    last_exc: Exception | None = None
+    for cand in resolve_chat_arg(ref):
+        try:
+            chat = await client.get_chat(cand)
+        except Exception as exc:
+            last_exc = exc
+            continue
+        title = (getattr(chat, "title", None)
+                 or getattr(chat, "username", None)
+                 or str(chat.id))
+        return await _recent_hits(client, chat.id, title, msgs, pattern)
+    raise RuntimeError(f"chat not found ({ref!r}): {last_exc}")
+
+
+async def scan_recent(client, limit_chats: Optional[int] = None,
+                     limit_msgs: Optional[int] = None,
+                     pattern: str = "ulp",
+                     progress: Optional[Callable[[int, str], Awaitable[None]]] = None,
+                     batch: Optional[int] = None,
+                     extras: Optional[list[str]] = None) -> list[dict]:
+    """The cheap 'lazy' pass: check only the LAST `limit_msgs` messages of
+    each of the newest dialogs (plus pinned extras, default
+    HUNT_AUTO_MSGS=30) instead of a full document search. Batches of
+    `limit_chats` run in parallel; per-chat failures are isolated.
+
+    Returns the same hit dicts as scan(). The hourly auto-hunt uses this,
+    so an ULP file that was posted within the window gets archived
+    automatically without the owner doing anything."""
+    cap_chats = limit_chats if limit_chats is not None else _cap_chats()
+    cap_msgs = limit_msgs if limit_msgs is not None else _cap_auto_msgs()
+    cap_batch = max(1, batch if batch is not None else _cap_batch())
+
+    dialogs = [d async for d in client.get_dialogs(limit=cap_chats)]
+    n = len(dialogs)
+
+    async def _one(dlg) -> list[dict]:
+        return await _recent_hits(client, dlg.chat.id, _chat_title(dlg),
+                                  cap_msgs, pattern)
+
+    per_chat: list[Optional[list]] = [None] * n
+    for start in range(0, n, cap_batch):
+        group = dialogs[start:start + cap_batch]
+        results = await asyncio.gather(*[_one(d) for d in group])
+        per_chat[start:start + len(group)] = results
+        done = start + len(group)
+        if progress:
+            await progress(done, _chat_title(dialogs[done - 1]))
+
+    hits: list[dict] = []
+    for res in per_chat:
+        hits.extend(res or [])
+
+    refs = extras if extras is not None else extra_chats()
+    for ref in refs:
+        try:
+            hits.extend(await _recent_hits_ref(client, ref, cap_msgs, pattern))
+        except Exception as exc:
+            logger.debug("hunt: recent extra %s skipped: %s", ref, exc)
+    return merge_hits(hits)
 
 
 async def fetch(client, hit: dict, dest_dir: str) -> str:

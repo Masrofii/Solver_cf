@@ -521,6 +521,10 @@ class UlpHuntTests(unittest.TestCase):
                 raise KeyError(f"chat {ref} not found (test)")
             return self.chats[ref]
 
+        async def get_chat_history(self, chat_id, limit=0):
+            ms = list(reversed(self.docs.get(chat_id, [])))
+            return ms[:limit] if limit else ms
+
         def search_messages(self, chat_id, query="", offset=0,
                            filter=None, limit=0, from_user=None):
             if chat_id in self.broken:
@@ -799,6 +803,58 @@ class UlpHuntTests(unittest.TestCase):
         self.assertEqual([(h["chat_id"], h["msg_id"]) for h in hits],
                          [(1, 1), (-1001, 2)],
                          "dialogs first, extras after, deduped by origin")
+
+    def test_scan_recent_last_n_msgs(self):
+        """'Lazy' hourly mode: only the LAST N messages of each chat are
+        checked (get_chat_history + local filter), never a full doc search."""
+        import asyncio
+        import ulp_hunt
+        c1 = self._Chat(1, "Alpha")
+        docs = {1: [
+            self._Msg(1, self._Doc("old.ulp", 10), 1732000000),   # outside last 2
+            self._Msg(2, self._Doc("notes.txt", 10), 1732100000), # last 2, no match
+            self._Msg(3, self._Doc("new.ulp", 10), 1732200000),   # last 2, match
+        ]}
+        client = self._FakeClient([self._Dlg(c1)], docs)
+        hits = asyncio.run(ulp_hunt.scan_recent(client, limit_chats=1,
+                                                limit_msgs=2, extras=[]))
+        self.assertEqual([h["msg_id"] for h in hits], [3],
+                         "only the last N messages are checked")
+        self.assertEqual(client.search_calls, [],
+                         "recent mode must not run document searches")
+
+    def test_scan_recent_extras(self):
+        import asyncio
+        import ulp_hunt
+        ch = self._Chat(-1001, "Pinned")
+        docs = {-1001: [self._Msg(9, self._Doc("p.ulp", 5), 1732300000)]}
+        client = self._FakeClient([], docs, chats={"-1001": ch})
+        hits = asyncio.run(ulp_hunt.scan_recent(client, limit_chats=1,
+                                                limit_msgs=5,
+                                                extras=["1"]))
+        self.assertEqual([(h["chat_id"], h["msg_id"]) for h in hits],
+                         [(-1001, 9)],
+                         "pinned extras are scanned in last-N-messages mode too")
+
+    def test_scan_recent_broken_chat_isolated(self):
+        import asyncio
+        import ulp_hunt
+        cs = [self._Chat(1, "A"), self._Chat(2, "B")]
+        docs = {1: [self._Msg(1, self._Doc("a.ulp", 10), 1732300000)]}
+        client = self._FakeClient([self._Dlg(c) for c in cs], docs,
+                                   broken_chats=(2,))
+        # broken chat's get_chat_history raises → isolated, sibling kept
+        orig = client.get_chat_history
+
+        async def broken_history(chat_id, limit=0):
+            if chat_id == 2:
+                raise RuntimeError("flood (test)")
+            return await orig(chat_id, limit)
+
+        client.get_chat_history = broken_history
+        hits = asyncio.run(ulp_hunt.scan_recent(client, limit_chats=2,
+                                                limit_msgs=10, extras=[]))
+        self.assertEqual([h["msg_id"] for h in hits], [1])
 
 
 if __name__ == "__main__":
