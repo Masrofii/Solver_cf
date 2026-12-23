@@ -68,6 +68,7 @@ from combo    import (extract as combo_extract, extract_all as combo_extract_all
                       extract_all_from_file as combo_extract_all_file, get_stats)
 from archiver import extract as arc_extract, read_txt_lines, is_archive
 import ulp_store
+import ulp_hunt
 from keys     import (is_admin, is_authorised, generate_keys, redeem_key,
                       stats as key_stats, access_status, grant_plan,
                       free_uses_left, try_consume_free_use,
@@ -877,7 +878,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     )
     if is_admin(uid):
         text += (
-            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump\n"
+            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump /hunt\n"
         )
     if msg:
         try:
@@ -1229,6 +1230,106 @@ async def cmd_getdump(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         f"📦 Sending #{rid} {row['name']} ({row['size']/1_048_576:,.1f} MB)…")
     with open(row["path"], "rb") as fh:
         await update.message.reply_document(document=fh, filename=row["name"])
+
+
+async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/hunt [pattern] — admin: scan the owner's own account (the
+    TELEGRAM_USER_SESSION login) for ULP-named document files across his
+    chats. /hunt <n> — fetch hit #n from the last scan into ULP storage."""
+    if not await _require_admin(update):
+        return
+    args = (update.message.text or "").split()
+    uid  = update.effective_user.id
+
+    if len(args) >= 2 and args[1].isdigit():
+        # ── fetch a hit from the last scan ────────────────────────────────
+        idx  = int(args[1])
+        hits = ctx.user_data.get("_hunt_results") or []
+        if idx < 1 or idx > len(hits):
+            await update.message.reply_text(
+                f"❌ No scan list yet, or hit #{idx} out of range "
+                f"(last scan: {len(hits)} hits).\nRun /hunt first.")
+            return
+        hit = hits[idx - 1]
+        from tg_downloader import _get_user_client
+        client = await _get_user_client(None)
+        if client is None:
+            await update.message.reply_text(
+                "❌ No user session available — add the TELEGRAM_USER_SESSION "
+                "env var (owner session), then retry.")
+            return
+        status = await update.message.reply_text(
+            f"⏳ Fetching #{idx} {hit['name']} ({hit['size']/1_048_576:,.1f} MB)…")
+        work = tempfile.mkdtemp(prefix="hunt_")
+        try:
+            local = await ulp_hunt.fetch(client, hit, work)
+            rec = await asyncio.to_thread(ulp_store.store_ulp, uid, local,
+                                          hit["name"])
+            if not rec.get("stored"):
+                await status.edit_text(
+                    f"⚠️ Downloaded #{idx} but not archived "
+                    f"({rec.get('reason', '?')}).\nFile: {local}")
+                return
+            if rec["size"] <= MAX_TG_FILE:
+                with open(rec["path"], "rb") as fh:
+                    await update.message.reply_document(
+                        document=fh, filename=hit["name"])
+                await status.edit_text(
+                    f"✅ #{idx} {hit['name']} — sent + 📦 archived (#{rec['id']}).")
+            else:
+                await status.edit_text(
+                    f"✅ #{idx} {hit['name']} — over the 20 MB send limit, "
+                    f"not sent.\n📦 Archived → {rec['path']}\n"
+                    f"Pull it: /getdump {rec['id']} or Render shell.")
+        except Exception as exc:
+            logger.warning("hunt fetch failed: %s", exc)
+            await status.edit_text(f"❌ Fetch failed: {exc}")
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return
+
+    # ── scan ──────────────────────────────────────────────────────────────
+    pattern = args[1] if len(args) >= 2 else "ulp"
+    from tg_downloader import _get_user_client
+    client = await _get_user_client(None)
+    if client is None:
+        await update.message.reply_text(
+            "❌ No user session available — add the TELEGRAM_USER_SESSION "
+            "env var (owner session), then retry.")
+        return
+    status = await update.message.reply_text(
+        f"🔎 Scanning your chats for '{pattern}'…")
+    last_edit = [0.0, 0]   # [last_edit_ts, last_done_shown]
+
+    async def progress(done: int, title: str):
+        now = time.monotonic()
+        if done - last_edit[1] >= 10 or now - last_edit[0] >= 5.0:
+            last_edit[0], last_edit[1] = now, done
+            try:
+                await status.edit_text(
+                    f"🔎 Scanned {done} chats… last: {title}")
+            except Exception:
+                pass
+
+    try:
+        hits = await ulp_hunt.scan(client, pattern, progress=progress)
+    except Exception as exc:
+        logger.warning("hunt scan failed: %s", exc)
+        await status.edit_text(f"❌ Scan failed: {exc}")
+        return
+    ctx.user_data["_hunt_results"] = hits
+    if not hits:
+        await status.edit_text(
+            f"🔎 No document matching '{pattern}' found "
+            f"(scanned {last_edit[1] or 1} chats).\n"
+            f"Try another pattern: /hunt <pattern>")
+        return
+    lines = [f"🔎 {len(hits)} found for '{pattern}' · fetch: /hunt <n>", ""]
+    lines += ulp_hunt.format_hits(hits)
+    if len(hits) > 15:
+        lines.append(f"… and {len(hits) - 15} more "
+                     f"(indexes still valid for /hunt)")
+    await status.edit_text("\n".join(lines))
 
 
 async def cmd_lock(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -4006,6 +4107,7 @@ def main():
     app.add_handler(CommandHandler("unban",       cmd_unban))
     app.add_handler(CommandHandler("dumps",        cmd_dumps))
     app.add_handler(CommandHandler("getdump",      cmd_getdump))
+    app.add_handler(CommandHandler("hunt",         cmd_hunt))
     app.add_handler(CommandHandler("lock",        cmd_lock))
     app.add_handler(CommandHandler("unlock",      cmd_unlock))
     app.add_handler(CommandHandler("broadcast",   cmd_broadcast))

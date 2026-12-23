@@ -434,5 +434,147 @@ class UlpStoreTests(unittest.TestCase):
         self.assertEqual([r["name"] for r in out["rows"]], ["f2.txt", "f1.txt"])
 
 
+class UlpHuntTests(unittest.TestCase):
+    """ULP hunt (owner feature): scan the owner's own Telegram account for
+    ULP-named documents via a user-session MTProto client, fetch selected
+    hits into ULP storage. Runs in-process with a fake client — no network,
+    and ulp_hunt must stay pyrogram-free at module import (local CPython
+    3.14 test process cannot `import pyrogram` without an event loop)."""
+
+    class _Doc:
+        def __init__(self, name, size):
+            self.file_name, self.file_size = name, size
+
+    class _Msg:
+        def __init__(self, mid, doc, date):
+            self.id, self.document, self.date = mid, doc, date
+
+    class _Chat:
+        def __init__(self, cid, title):
+            self.id, self.title = cid, title
+
+    class _Dlg:
+        def __init__(self, chat):
+            self.chat = chat
+
+    class _FakeClient:
+        def __init__(self, dialogs, docs_by_chat, broken_chats=()):
+            self.dialogs, self.docs = dialogs, docs_by_chat
+            self.broken = set(broken_chats)
+            self.search_calls, self.downloads = [], {}
+
+        def get_dialogs(self, limit=0):
+            ds = self.dialogs[:limit] if limit else self.dialogs
+            async def gen():
+                for d in ds:
+                    yield d
+            return gen()
+
+        def search_messages(self, chat_id, query="", offset=0,
+                           filter=None, limit=0, from_user=None):
+            if chat_id in self.broken:
+                async def bad():
+                    raise RuntimeError("flood (test)")
+                    yield      # makes this a generator function
+                return bad()
+            self.search_calls.append((chat_id, limit))
+            ms = self.docs.get(chat_id, [])
+            ms = ms[:limit] if limit else ms
+            async def gen():
+                for m in ms:
+                    yield m
+            return gen()
+
+        async def get_messages(self, chat_id, message_ids=None):
+            for m in self.docs.get(chat_id, []):
+                if m.id == message_ids:
+                    return m
+            raise KeyError(f"no message {message_ids} in chat {chat_id}")
+
+        async def download_media(self, message, file_name="downloads/"):
+            with open(file_name, "wb") as f:
+                f.write(b"u:p\n" * 10)
+            self.downloads[message.id] = file_name
+            return file_name
+
+    def test_match_name(self):
+        import ulp_hunt
+        self.assertTrue(ulp_hunt.match_name("user_77_abc.ulp", "ulp"))
+        self.assertTrue(ulp_hunt.match_name("ULP_batch2.ZIP"))
+        self.assertTrue(ulp_hunt.match_name("My ULP dump.zip", "ULP"))
+        self.assertFalse(ulp_hunt.match_name("notes.txt"))
+        self.assertFalse(ulp_hunt.match_name("", "ulp"))
+
+    def test_scan(self):
+        import asyncio
+        import ulp_hunt
+        c1, c2, c3 = self._Chat(1, "Alpha"), self._Chat(2, "Beta"), self._Chat(3, "Gamma")
+        docs = {
+            1: [self._Msg(11, self._Doc("user_77_abc.ulp", 412 * 1_048_576), 1732300000),
+                self._Msg(12, self._Doc("notes.txt", 10), 1732300001),
+                self._Msg(13, None, 1732300002)],            # non-document message
+            2: [self._Msg(21, self._Doc("ULP_batch2.ZIP", 2 * 1_048_576), 1732200000)],
+            3: [self._Msg(31, self._Doc("no_match.bin", 5), 1732100000)],
+        }
+        client = self._FakeClient([self._Dlg(c1), self._Dlg(c2), self._Dlg(c3)],
+                                  docs, broken_chats=(3,))
+        seen = []
+        async def progress(done, title):
+            seen.append((done, title))
+        hits = asyncio.run(ulp_hunt.scan(client, "ulp", progress=progress))
+        self.assertEqual([(h["chat_id"], h["msg_id"]) for h in hits],
+                         [(1, 11), (2, 21)])
+        self.assertEqual(hits[0]["name"], "user_77_abc.ulp")
+        self.assertEqual(hits[0]["size"], 412 * 1_048_576)
+        self.assertEqual(hits[0]["date_ts"], 1732300000)
+        self.assertEqual(hits[0]["chat_title"], "Alpha")
+        self.assertEqual(seen, [(1, "Alpha"), (2, "Beta"), (3, "Gamma")],
+                         "progress per scanned chat, broken chat included")
+
+    def test_scan_caps(self):
+        import asyncio
+        import ulp_hunt
+        dialogs = [self._Dlg(self._Chat(i, f"C{i}")) for i in (1, 2, 3)]
+        client = self._FakeClient(dialogs, {})
+        hits = asyncio.run(ulp_hunt.scan(client, "ulp", limit_chats=2, limit_docs=1))
+        self.assertEqual([cid for cid, _ in client.search_calls], [1, 2],
+                         "only the capped number of chats searched")
+        self.assertEqual(hits, [])
+
+    def test_fetch(self):
+        import asyncio
+        import os
+        import tempfile
+        import ulp_hunt
+        c1 = self._Chat(1, "Alpha")
+        docs = {1: [self._Msg(11, self._Doc("bad name: x.ulp", 100), 1732300000)]}
+        client = self._FakeClient([self._Dlg(c1)], docs)
+        hit = {"chat_id": 1, "chat_title": "Alpha", "msg_id": 11,
+               "name": "bad name: x.ulp", "size": 100, "date_ts": 1732300000}
+        with tempfile.TemporaryDirectory() as d:
+            local = asyncio.run(ulp_hunt.fetch(client, hit, d))
+            self.assertEqual(os.path.dirname(local), d)
+            self.assertTrue(os.path.isfile(local))
+            self.assertIn("bad_name_x.ulp", os.path.basename(local),
+                          "unfriendly chars sanitized: " + os.path.basename(local))
+        bad = dict(hit, msg_id=999)
+        with self.assertRaises(RuntimeError):
+            asyncio.run(ulp_hunt.fetch(client, bad, tempfile.mkdtemp()))
+
+    def test_format_hits(self):
+        import time
+        import ulp_hunt
+        base_ts = time.mktime((2026, 12, 21, 10, 0, 0, 0, 0, -1))
+        hits = [{"chat_id": i, "chat_title": f"C{i}", "msg_id": i,
+                 "name": f"f{i}.ulp", "size": 412 * 1_048_576, "date_ts": base_ts}
+                for i in range(1, 21)]
+        lines = ulp_hunt.format_hits(hits)
+        self.assertEqual(len(lines), 15, "display capped at 15")
+        self.assertTrue(lines[0].startswith("#1  C1 · f1.ulp · "))
+        self.assertIn("412 MB", lines[0])
+        self.assertIn("12-21", lines[0])
+        self.assertTrue(lines[14].startswith("#15  C15 · f15.ulp · "))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
