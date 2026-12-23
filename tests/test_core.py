@@ -561,6 +561,29 @@ class UlpHuntTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             asyncio.run(ulp_hunt.fetch(client, bad, tempfile.mkdtemp()))
 
+    def test_datetime_date_normalized(self):
+        """Live crash (2026-12-23, /hunt on Render): real pyrogram's
+        Message.date is a datetime, not a unix int — the fake-client tests
+        above used ints and hid it. Scan must normalize to a unix float and
+        format_hits must survive either type (old pickled _hunt_results may
+        still hold datetimes)."""
+        import asyncio
+        import datetime
+        import ulp_hunt
+        c1 = self._Chat(1, "Alpha")
+        dt = datetime.datetime(2026, 12, 21, 10, 0, 0)
+        docs = {1: [self._Msg(11, self._Doc("a.ulp", 100), dt)]}
+        client = self._FakeClient([self._Dlg(c1)], docs)
+        hits = asyncio.run(ulp_hunt.scan(client, "ulp", doc_filter=42))
+        self.assertEqual(len(hits), 1)
+        self.assertIsInstance(hits[0]["date_ts"], float,
+                              "scan must normalize datetime -> unix float")
+        line = ulp_hunt.format_hits(hits)[0]
+        self.assertIn("12-21", line)
+        # format_hits alone must also tolerate a raw datetime (persisted state)
+        legacy = dict(hits[0], date_ts=dt)
+        self.assertIn("12-21", ulp_hunt.format_hits([legacy])[0])
+
     def test_format_hits(self):
         import time
         import ulp_hunt

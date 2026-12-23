@@ -75,13 +75,15 @@ async def scan(client, pattern: str = "ulp",
                     continue
                 if not match_name(getattr(doc, "file_name", ""), pattern):
                     continue
+                d = m.date
+                date_ts = d.timestamp() if hasattr(d, "timestamp") else d
                 hits.append({
                     "chat_id": cid,
                     "chat_title": title,
                     "msg_id": m.id,
                     "name": getattr(doc, "file_name", ""),
                     "size": int(getattr(doc, "file_size", 0) or 0),
-                    "date_ts": m.date,
+                    "date_ts": date_ts,
                 })
         except Exception as exc:
             logger.debug("hunt: chat %s (%s) skipped: %s", cid, title, exc)
@@ -121,11 +123,20 @@ async def fetch(client, hit: dict, dest_dir: str) -> str:
     return path
 
 
+def _local_date_str(v) -> str:
+    """MM-DD from either a unix timestamp or a datetime (legacy pickled
+    hit lists may still hold datetimes)."""
+    ts = getattr(v, "timestamp", None)
+    if callable(ts):
+        v = ts()
+    return time.strftime("%m-%d", time.localtime(v))
+
+
 def format_hits(hits: list[dict], limit: int = 15) -> list[str]:
     """Numbered plain-text lines for the /hunt reply (display capped)."""
     lines = []
     for i, h in enumerate(hits[:limit], 1):
-        ts = time.strftime("%m-%d", time.localtime(h["date_ts"]))
+        ts = _local_date_str(h["date_ts"])
         lines.append(
             f"#{i}  {h['chat_title']} · {h['name']} · "
             f"{h['size'] / 1_048_576:,.0f} MB · {ts}"
