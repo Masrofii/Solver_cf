@@ -171,6 +171,19 @@ def resolve_chat_arg(ref: str) -> list[str]:
     return [s]
 
 
+async def resolve_ref(client, ref: str):
+    """Resolve an owner-typed ref (id / -100 id / @username / t.me/c link)
+    to a pyrogram chat object via get_chat, trying candidates
+    most-likely first. Raises RuntimeError if none resolve."""
+    last_exc: Exception | None = None
+    for cand in resolve_chat_arg(ref):
+        try:
+            return await client.get_chat(cand)
+        except Exception as exc:
+            last_exc = exc
+    raise RuntimeError(f"chat not found ({ref!r}): {last_exc}")
+
+
 async def scan_chat(client, ref: str, pattern: str = "ulp",
                     limit_docs: Optional[int] = None,
                     doc_filter=None) -> list[dict]:
@@ -186,36 +199,29 @@ async def scan_chat(client, ref: str, pattern: str = "ulp",
         doc_filter = enums.MessagesFilter.DOCUMENT
 
     cap_docs = limit_docs if limit_docs is not None else _cap_docs()
-    last_exc: Exception | None = None
-    for cand in resolve_chat_arg(ref):
-        try:
-            chat = await client.get_chat(cand)
-        except Exception as exc:
-            last_exc = exc
+    chat = await resolve_ref(client, ref)
+    title = (getattr(chat, "title", None)
+             or getattr(chat, "username", None)
+             or str(chat.id))
+    hits: list[dict] = []
+    async for m in client.search_messages(chat.id, filter=doc_filter,
+                                           limit=cap_docs):
+        doc = getattr(m, "document", None)
+        if doc is None:
             continue
-        title = (getattr(chat, "title", None)
-                 or getattr(chat, "username", None)
-                 or str(chat.id))
-        hits: list[dict] = []
-        async for m in client.search_messages(chat.id, filter=doc_filter,
-                                               limit=cap_docs):
-            doc = getattr(m, "document", None)
-            if doc is None:
-                continue
-            if not match_name(getattr(doc, "file_name", ""), pattern):
-                continue
-            d = m.date
-            date_ts = d.timestamp() if hasattr(d, "timestamp") else d
-            hits.append({
-                "chat_id": chat.id,
-                "chat_title": title,
-                "msg_id": m.id,
-                "name": getattr(doc, "file_name", ""),
-                "size": int(getattr(doc, "file_size", 0) or 0),
-                "date_ts": date_ts,
-            })
-        return hits
-    raise RuntimeError(f"chat not found ({ref!r}): {last_exc}")
+        if not match_name(getattr(doc, "file_name", ""), pattern):
+            continue
+        d = m.date
+        date_ts = d.timestamp() if hasattr(d, "timestamp") else d
+        hits.append({
+            "chat_id": chat.id,
+            "chat_title": title,
+            "msg_id": m.id,
+            "name": getattr(doc, "file_name", ""),
+            "size": int(getattr(doc, "file_size", 0) or 0),
+            "date_ts": date_ts,
+        })
+    return hits
 
 
 def origin_of(hit: dict) -> str:
@@ -224,9 +230,10 @@ def origin_of(hit: dict) -> str:
 
 
 def select_new_hits(hits: list[dict], known_origins: set,
-                    max_files: int, max_mb: int) -> list[dict]:
+                    max_files: Optional[int], max_mb: int) -> list[dict]:
     """Pure selection for the auto-hunt: drop already-archived origins,
-    skip oversized files, cap the run. Order preserved."""
+    skip oversized files, cap the run. Order preserved.
+    max_files=0/None → no cap (process everything new)."""
     out: list[dict] = []
     for h in hits:
         o = origin_of(h)
@@ -237,7 +244,7 @@ def select_new_hits(hits: list[dict], known_origins: set,
                         h.get("name"), h.get("size", 0) / 1_048_576, max_mb)
             continue
         out.append(h)
-        if len(out) >= max_files:
+        if max_files and len(out) >= max_files:
             break
     return out
 
@@ -382,6 +389,53 @@ async def scan_recent(client, limit_chats: Optional[int] = None,
     return merge_hits(hits)
 
 
+def select_unchecked(dialogs, checked_ts: dict, limit: int) -> list:
+    """Rotation picker: the `limit` dialogs checked least recently
+    (never-checked first). `checked_ts` = {chat_id: epoch}; a missing
+    key means never checked. Dialog order (newest-first) breaks ties,
+    so two never-checked chats keep their recency order."""
+    def key(dlg):
+        return float(checked_ts.get(dlg.chat.id, 0.0))
+    return sorted(dialogs, key=key)[:max(0, limit)]
+
+
+def _msg_date_ts(m):
+    d = m.date
+    return d.timestamp() if hasattr(d, "timestamp") else d
+
+
+async def scan_since(client, cid, title: str, since_ts: float,
+                     limit_msgs: int, pattern: str = "ulp") -> list[dict]:
+    """Last-N-messages check for ONE known chat id, but only messages
+    POSTED AFTER `since_ts` (0 = all N). The incremental pass: a quiet
+    chat costs the same as before, a busy one never re-reads old
+    messages. Same hit dicts as scan()."""
+    try:
+        ms = await client.get_chat_history(cid, limit=limit_msgs)
+    except Exception as exc:
+        logger.debug("hunt: since chat %s (%s) skipped: %s", cid, title, exc)
+        return []
+    out: list[dict] = []
+    for m in ms:
+        ts = _msg_date_ts(m)
+        if since_ts and ts <= since_ts:
+            continue
+        doc = getattr(m, "document", None)
+        if doc is None:
+            continue
+        if not match_name(getattr(doc, "file_name", ""), pattern):
+            continue
+        out.append({
+            "chat_id": cid,
+            "chat_title": title,
+            "msg_id": m.id,
+            "name": getattr(doc, "file_name", ""),
+            "size": int(getattr(doc, "file_size", 0) or 0),
+            "date_ts": ts,
+        })
+    return out
+
+
 async def fetch(client, hit: dict, dest_dir: str) -> str:
     """Download one hit's document via the user client into dest_dir.
 
@@ -397,10 +451,12 @@ async def fetch(client, hit: dict, dest_dir: str) -> str:
 
     base = _SAFE.sub("_", os.path.basename(hit.get("name") or "ulp"))[:80] or "ulp"
     ts = time.strftime("%Y%m%d-%H%M%S")
-    dest = os.path.join(dest_dir, f"{ts}_{base}")
+    # origin tag: parallel fetches of same-named files never collide
+    tag = f"{hit.get('chat_id')}x{hit.get('msg_id')}"
+    dest = os.path.join(dest_dir, f"{ts}_{base}_{tag}")
     i = 1
     while os.path.exists(dest):
-        dest = os.path.join(dest_dir, f"{ts}_{base}-{i}")
+        dest = os.path.join(dest_dir, f"{ts}_{base}_{tag}-{i}")
         i += 1
 
     try:

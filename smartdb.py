@@ -156,6 +156,14 @@ _SCHEMA = (
         seen_at   REAL NOT NULL
     )
     """,
+    # When each chat was last checked by the auto-hunt — the rotation
+    # always picks the 30 least-recently-checked dialogs first.
+    """
+    CREATE TABLE IF NOT EXISTS hunt_chat_ts (
+        chat_id   INTEGER PRIMARY KEY,
+        last_ts   REAL NOT NULL
+    )
+    """,
 )
 
 
@@ -457,6 +465,28 @@ def hunt_seen_all() -> set[str]:
     so an evicted file is not re-downloaded on the next hourly pass."""
     rows = connect().execute("SELECT origin FROM hunt_seen").fetchall()
     return {r["origin"] for r in rows}
+
+
+def hunt_chat_ts_all() -> dict:
+    """{chat_id: last-checked epoch} for every chat the auto-hunt has
+    ever touched."""
+    rows = connect().execute(
+        "SELECT chat_id, last_ts FROM hunt_chat_ts"
+    ).fetchall()
+    return {int(r["chat_id"]): float(r["last_ts"]) for r in rows}
+
+
+def hunt_chat_ts_set_many(mapping: dict) -> None:
+    """Stamp last-checked times in one batch ({chat_id: epoch})."""
+    if not mapping:
+        return
+    conn = connect()
+    conn.executemany(
+        "INSERT INTO hunt_chat_ts(chat_id, last_ts) VALUES(?,?)"
+        " ON CONFLICT(chat_id) DO UPDATE SET last_ts=excluded.last_ts",
+        [(int(c), float(t)) for c, t in mapping.items()],
+    )
+    conn.commit()
 
 
 # ── snipe jobs ───────────────────────────────────────────────────────────────

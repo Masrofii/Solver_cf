@@ -60,18 +60,24 @@ services:
       - key: ULP_STORE_TOTAL_MAX_MB
         value: "102400"
       # ULP hunt: scans the owner's own Telegram account for ULP files.
-      # /hunt (manual) + hourly auto-hunt archives NEW files to /dumps itself.
+      # /hunt (manual) + auto-hunt (default: every 10 min) archives EVERY
+      # new file to /dumps — unlimited, parallel downloads, rotates the
+      # 30 least-recently-checked chats, per-chat since-timestamp watermark.
       # HUNT_EXTRA_CHATS: comma-separated chat ids/links always included —
       # pinned ULP channels stay reachable even when quiet (default: 4363569216).
       - key: HUNT_EXTRA_CHATS
         value: "4363569216"
       - key: HUNT_AUTO_CHATS
         value: "30"
+      - key: HUNT_AUTO_POOL
+        value: "200"
       - key: HUNT_AUTO_MSGS
         value: "30"
       - key: HUNT_AUTO_INTERVAL
-        value: "3600"
+        value: "600"
       - key: HUNT_AUTO_MAX_FILES
-        value: "5"
+        value: "0"   # 0 = unlimited ("process as much as you want")
+      - key: HUNT_FETCH_CONCURRENCY
+        value: "4"
       - key: HUNT_AUTO_MAX_MB
         value: "4096"

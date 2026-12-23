@@ -788,6 +788,20 @@ class UlpHuntTests(unittest.TestCase):
         self.assertEqual([h["msg_id"] for h in out2], [11, 12, 21, 22],
                          "order preserved with no caps")
 
+    def test_select_new_hits_unlimited(self):
+        """max_files=0 → no cap: every new hit is selected ('process as
+        much as you want'); oversized files are still skipped."""
+        import ulp_hunt
+        hits = [
+            {"chat_id": 1, "msg_id": i, "name": f"f{i}.ulp", "size": 10,
+             "date_ts": i, "chat_title": "A"}
+            for i in range(1, 7)
+        ] + [{"chat_id": 9, "msg_id": 99, "name": "huge.ulp",
+              "size": 10 * 1024 * 1024, "date_ts": 9, "chat_title": "H"}]
+        out = ulp_hunt.select_new_hits(hits, set(), max_files=0, max_mb=1)
+        self.assertEqual([h["msg_id"] for h in out], [1, 2, 3, 4, 5, 6],
+                         "unlimited: all new hits kept, oversized skipped")
+
     def test_scan_all_merges_extras(self):
         import asyncio
         import ulp_hunt
@@ -855,6 +869,57 @@ class UlpHuntTests(unittest.TestCase):
         hits = asyncio.run(ulp_hunt.scan_recent(client, limit_chats=2,
                                                 limit_msgs=10, extras=[]))
         self.assertEqual([h["msg_id"] for h in hits], [1])
+
+    def test_select_unchecked(self):
+        """Rotation picker: the never-checked dialogs come first (in
+        dialog/recency order), then the ones checked longest ago."""
+        import ulp_hunt
+        dlgs = [self._Dlg(self._Chat(i, f"C{i}")) for i in (1, 2, 3, 4, 5)]
+        checked = {2: 500.0, 4: 900.0}    # 1, 3, 5 never checked; 2 oldest
+        picks = ulp_hunt.select_unchecked(dlgs, checked, 3)
+        self.assertEqual([d.chat.id for d in picks], [1, 3, 5],
+                         "never-checked first, dialog order kept")
+        picks2 = ulp_hunt.select_unchecked(dlgs, checked, 5)
+        self.assertEqual([d.chat.id for d in picks2], [1, 3, 5, 2, 4],
+                         "then oldest last-checked; recency breaks ties")
+
+    def test_scan_since(self):
+        """Watermark scanner: only messages POSTED AFTER the chat's last
+        check are considered (since=0 → all of the last-N window).
+        datetime dates (real pyrogram) normalize to unix floats."""
+        import asyncio
+        import datetime
+        import ulp_hunt
+        c1 = self._Chat(1, "Alpha")
+        dt = datetime.datetime(2026, 12, 23, 10, 0, 0)   # ~epoch 1.77e9
+        docs = {1: [
+            self._Msg(1, self._Doc("old.ulp", 10), 1000),     # <= since → skip
+            self._Msg(2, self._Doc("mid.txt", 10), 2000),     # <= since → skip
+            self._Msg(3, self._Doc("new.ulp", 10), 3000),     # > since → hit
+            self._Msg(4, self._Doc("newer.ulp", 10), dt),     # datetime → hit
+        ]}
+        client = self._FakeClient([self._Dlg(c1)], docs)
+        # first-ever check: since=0 → whole window
+        hits0 = asyncio.run(ulp_hunt.scan_since(client, 1, "Alpha", 0.0,
+                                                30, "ulp"))
+        self.assertEqual([h["msg_id"] for h in hits0], [4, 3, 1])
+        self.assertIsInstance(hits0[0]["date_ts"], float)
+        # follow-up check: since=2000 → only what posted after
+        hits = asyncio.run(ulp_hunt.scan_since(client, 1, "Alpha", 2000.0,
+                                               30, "ulp"))
+        self.assertEqual([h["msg_id"] for h in hits], [4, 3])
+
+    def test_resolve_ref(self):
+        import asyncio
+        import ulp_hunt
+        ch = self._Chat(-1001, "Pinned")
+        client = self._FakeClient([], {}, chats={"-1001": ch})
+        got = asyncio.run(ulp_hunt.resolve_ref(client, "1"))
+        self.assertEqual(got.id, -1001,
+                         "bare id resolves via its -100 channel form")
+        client_bad = self._FakeClient([], {}, broken_refs=("x", "-100x"))
+        with self.assertRaises(RuntimeError):
+            asyncio.run(ulp_hunt.resolve_ref(client_bad, "x"))
 
 
 if __name__ == "__main__":

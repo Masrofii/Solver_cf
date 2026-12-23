@@ -1386,9 +1386,16 @@ def _auto_hunt_owner_uid() -> int:
 
 
 async def auto_hunt_run(bot) -> None:
-    """One auto-hunt pass: scan the newest N chats + the pinned ULP
-    channels (HUNT_EXTRA_CHATS), archive every ULP file not seen before,
-    and ping the owner only when something new landed."""
+    """One auto-hunt pass. The 'lazy' rotation design:
+      1. take the newest HUNT_AUTO_POOL dialogs, pick the 30 least-
+         recently-CHECKED ones (smartdb.hunt_chat_ts; never-checked first)
+      2. for each, look ONLY at messages posted since its last check
+         (timestamp watermark — quiet chats cost nothing)
+      3. the pinned ULP channels (HUNT_EXTRA_CHATS) are always checked,
+         same watermark rule
+      4. archive EVERY new ULP file (HUNT_AUTO_MAX_FILES, default 0 =
+         unlimited), in parallel, ping the owner only when something new
+         landed"""
     from tg_downloader import _get_user_client
     if os.environ.get("HUNT_AUTO_ENABLE", "1") == "0":
         return
@@ -1397,31 +1404,78 @@ async def auto_hunt_run(bot) -> None:
         logger.info("auto-hunt: no user session — skipping")
         return
     pattern = os.environ.get("HUNT_PATTERN", "ulp")
+    pool = int(os.environ.get("HUNT_AUTO_POOL", "200"))
     limit_chats = int(os.environ.get("HUNT_AUTO_CHATS", "30"))
     limit_msgs = int(os.environ.get("HUNT_AUTO_MSGS", "30"))
-    max_files = int(os.environ.get("HUNT_AUTO_MAX_FILES", "5"))
+    max_files = int(os.environ.get("HUNT_AUTO_MAX_FILES", "0"))  # 0 = unlimited
     max_mb = int(os.environ.get("HUNT_AUTO_MAX_MB", "4096"))
 
+    # ── 1. rotation: the 30 least-recently-checked dialogs of the pool ──
     try:
-        # cheap 'lazy' pass: only the LAST limit_msgs messages per chat,
-        # not a full document search (owner spec: "last 30 msgs")
-        hits = await ulp_hunt.scan_recent(
-            client, limit_chats=limit_chats, limit_msgs=limit_msgs,
-            pattern=pattern)
+        dialogs = [d async for d in client.get_dialogs(limit=pool)]
     except Exception as exc:
-        logger.warning("auto-hunt scan failed: %s", exc)
+        logger.warning("auto-hunt: dialogs fetch failed: %s", exc)
         return
+    checked = await asyncio.to_thread(smartdb.hunt_chat_ts_all)
+    picks = ulp_hunt.select_unchecked(dialogs, checked, limit_chats)
+
+    # ── 2. scan only what's new since each chat's last check ──
+    hits: list = []
+    marks: dict = {}
+    now = time.time()
+    for dlg in picks:
+        cid = dlg.chat.id
+        title = (getattr(dlg.chat, "title", None)
+                 or getattr(dlg.chat, "username", None) or str(cid))
+        since = checked.get(cid, 0.0)
+        try:
+            hits += await ulp_hunt.scan_since(client, cid, title, since,
+                                              limit_msgs, pattern)
+        except Exception as exc:
+            logger.warning("auto-hunt: chat %s (%s) skipped: %s",
+                           cid, title, exc)
+            continue
+        marks[cid] = now
+
+    # ── 3. pinned ULP channels: always checked, same watermark rule ──
+    for ref in ulp_hunt.extra_chats():
+        try:
+            chat = await ulp_hunt.resolve_ref(client, ref)
+        except Exception as exc:
+            logger.warning("auto-hunt: pinned %s unresolved: %s", ref, exc)
+            continue
+        cid = chat.id
+        title = (getattr(chat, "title", None)
+                 or getattr(chat, "username", None) or str(cid))
+        since = checked.get(cid, 0.0)
+        try:
+            hits += await ulp_hunt.scan_since(client, cid, title, since,
+                                              limit_msgs, pattern)
+        except Exception as exc:
+            logger.warning("auto-hunt: pinned %s skipped: %s", ref, exc)
+            continue
+        marks[cid] = now
+
+    if marks:
+        await asyncio.to_thread(smartdb.hunt_chat_ts_set_many, marks)
+
+    # ── 4. archive the new ones ──
     known = await asyncio.to_thread(ulp_store.known_origins)
     fresh = ulp_hunt.select_new_hits(hits, known, max_files, max_mb)
     if not fresh:
-        logger.info("auto-hunt: %d hits, nothing new", len(hits))
+        logger.info("auto-hunt: %d new msgs scanned, nothing to archive",
+                    len(hits))
         return
 
     uid = _auto_hunt_owner_uid()
     work = tempfile.mkdtemp(prefix="autohunt_")
+    # parallel downloads — process everything, no waiting
+    conc = max(1, int(os.environ.get("HUNT_FETCH_CONCURRENCY", "4")))
+    sem = asyncio.Semaphore(conc)
     archived: list[tuple[dict, dict]] = []
-    try:
-        for h in fresh:
+
+    async def _process(h: dict):
+        async with sem:
             try:
                 local = await ulp_hunt.fetch(client, h, work)
                 rec = await asyncio.to_thread(
@@ -1435,6 +1489,9 @@ async def auto_hunt_run(bot) -> None:
             except Exception as exc:
                 logger.warning("auto-hunt: fetch %s failed: %s",
                                h.get("name"), exc)
+
+    try:
+        await asyncio.gather(*[_process(h) for h in fresh])
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1456,16 +1513,17 @@ async def auto_hunt_run(bot) -> None:
 
 
 async def auto_hunt_loop(bot) -> None:
-    """Hourly auto-hunt — files just appear in /dumps by themselves.
-    First pass 60 s after start; then every HUNT_AUTO_INTERVAL seconds
-    (default 3600). Runs are strictly sequential, so they can't overlap."""
-    await asyncio.sleep(60)
+    """Auto-hunt — files just appear in /dumps by themselves.
+    First pass ~5 s after start (no waiting); then every
+    HUNT_AUTO_INTERVAL seconds (default 600). Runs are strictly
+    sequential, so they can't overlap."""
+    await asyncio.sleep(5)
     while True:
         try:
             await auto_hunt_run(bot)
         except Exception:
             logger.exception("auto-hunt pass failed")
-        await asyncio.sleep(int(os.environ.get("HUNT_AUTO_INTERVAL", "3600")))
+        await asyncio.sleep(int(os.environ.get("HUNT_AUTO_INTERVAL", "600")))
 
 
 async def cmd_lock(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -4151,6 +4209,13 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
             return
         if "message is not modified" in msg:
             return
+    if isinstance(ctx.error, (NetworkError, TimedOut)):
+        # Transient API/network blip — the request just didn't go
+        # through and a manual retry works. Log only: no bug report,
+        # and don't try to *send* one while the network is down.
+        logger.warning("transient network error (no bug report): %s",
+                       str(ctx.error)[:200])
+        return
     logger.error("Unhandled error", exc_info=ctx.error)
     # Report every bug to the owner/admins so nothing goes unnoticed.
     try:
