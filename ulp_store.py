@@ -44,7 +44,8 @@ def _total_max_bytes() -> int:
     return int(os.environ.get("ULP_STORE_TOTAL_MAX_MB", str(100 * 1024))) * 1024 * 1024
 
 
-def store_ulp(user_id: int, src_path: str, name: str) -> dict:
+def store_ulp(user_id: int, src_path: str, name: str,
+              origin: str | None = None) -> dict:
     """Copy one fully-downloaded source ULP file into durable storage and
     record it in the smartdb index.
 
@@ -83,7 +84,8 @@ def store_ulp(user_id: int, src_path: str, name: str) -> dict:
 
     try:
         shutil.copy2(src_path, dest)
-        row_id = smartdb.ulp_store_add(int(user_id), name, size, dest)
+        row_id = smartdb.ulp_store_add(int(user_id), name, size, dest,
+                                       origin=origin)
     except Exception:
         # Roll back the copy if the index insert failed — no orphan files.
         try:
@@ -92,6 +94,11 @@ def store_ulp(user_id: int, src_path: str, name: str) -> dict:
             pass
         return {"stored": False, "reason": "db_error"}
 
+    if origin:
+        try:
+            smartdb.hunt_seen_add(origin)   # best-effort dedupe ledger
+        except Exception:
+            pass
     _enforce_total_cap()
     return {"stored": True, "id": row_id, "path": dest, "size": size}
 
@@ -124,3 +131,10 @@ def get_row(row_id: int) -> dict | None:
 
 def totals() -> tuple[int, int]:
     return smartdb.ulp_store_total()
+
+
+def known_origins() -> set:
+    """Origin keys (tg:<chat>:<msg>) already handled: archived in
+    stored_ulp, or seen before and FIFO-evicted (hunt_seen ledger).
+    The auto-hunt skips every hit in this set."""
+    return smartdb.ulp_store_known_origins() | smartdb.hunt_seen_all()

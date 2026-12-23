@@ -433,6 +433,47 @@ class UlpStoreTests(unittest.TestCase):
         self.assertEqual(out["n"], 2, "oldest file must be FIFO-evicted")
         self.assertEqual([r["name"] for r in out["rows"]], ["f2.txt", "f1.txt"])
 
+    def test_origin_roundtrip_seen_survives_eviction(self):
+        lines = ["import json, os, ulp_store"]
+        for i in range(3):
+            p = os.path.join(self.dir, f"o{i}.txt")
+            with open(p, "wb") as f:
+                f.write(b"z" * (512 * 1024))
+            lines.append(
+                f"r{i} = ulp_store.store_ulp(7, {p!r}, 'o{i}.txt', "
+                f"origin='tg:9:{i}')\n"
+            )
+        lines.append(
+            "print(json.dumps({'known': sorted(ulp_store.known_origins()),"
+            " 'n': ulp_store.totals()[0]}))"
+        )
+        out = self._run("\n".join(lines), ULP_STORE_TOTAL_MAX_MB="1")
+        self.assertEqual(out["n"], 2, "oldest file FIFO-evicted")
+        self.assertEqual(out["known"], ["tg:9:0", "tg:9:1", "tg:9:2"],
+                         "hunt_seen keeps every origin even after eviction — "
+                         "the auto-hunt must not re-download evicted files")
+
+    def test_origin_column_migrates_old_db(self):
+        import sqlite3
+        conn = sqlite3.connect(self.db)
+        conn.executescript(
+            "CREATE TABLE stored_ulp ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "user_id INTEGER NOT NULL, name TEXT NOT NULL,"
+            "size INTEGER NOT NULL, path TEXT NOT NULL,"
+            "created_at REAL NOT NULL);"
+        )
+        conn.commit()
+        conn.close()
+        out = self._run(
+            "import json, smartdb\n"
+            "cols = [r[1] for r in smartdb.connect()"
+            ".execute('PRAGMA table_info(stored_ulp)').fetchall()]\n"
+            "print(json.dumps({'cols': cols}))\n"
+        )
+        self.assertIn("origin", out["cols"],
+                      "a pre-origin production DB gains the column on connect")
+
 
 class UlpHuntTests(unittest.TestCase):
     """ULP hunt (owner feature): scan the owner's own Telegram account for
@@ -458,9 +499,12 @@ class UlpHuntTests(unittest.TestCase):
             self.chat = chat
 
     class _FakeClient:
-        def __init__(self, dialogs, docs_by_chat, broken_chats=()):
+        def __init__(self, dialogs, docs_by_chat, broken_chats=(),
+                     chats=None, broken_refs=()):
             self.dialogs, self.docs = dialogs, docs_by_chat
             self.broken = set(broken_chats)
+            self.chats = dict(chats or {})
+            self.broken_refs = set(broken_refs)
             self.search_calls, self.downloads = [], {}
 
         def get_dialogs(self, limit=0):
@@ -469,6 +513,13 @@ class UlpHuntTests(unittest.TestCase):
                 for d in ds:
                     yield d
             return gen()
+
+        async def get_chat(self, ref):
+            if ref in self.broken_refs:
+                raise RuntimeError(f"no such chat {ref} (test)")
+            if ref not in self.chats:
+                raise KeyError(f"chat {ref} not found (test)")
+            return self.chats[ref]
 
         def search_messages(self, chat_id, query="", offset=0,
                            filter=None, limit=0, from_user=None):
@@ -528,8 +579,15 @@ class UlpHuntTests(unittest.TestCase):
         self.assertEqual(hits[0]["size"], 412 * 1_048_576)
         self.assertEqual(hits[0]["date_ts"], 1732300000)
         self.assertEqual(hits[0]["chat_title"], "Alpha")
-        self.assertEqual(seen, [(1, "Alpha"), (2, "Beta"), (3, "Gamma")],
-                         "progress per scanned chat, broken chat included")
+        # default batch (8) puts all 3 chats in one batch → one progress
+        # call; broken chat still counted as scanned
+        self.assertEqual(seen, [(3, "Gamma")])
+        # batch=1 restores per-chat progress (old contract)
+        seen2 = []
+        async def progress2(done, title):
+            seen2.append((done, title))
+        asyncio.run(ulp_hunt.scan(client, "ulp", progress=progress2, batch=1))
+        self.assertEqual(seen2, [(1, "Alpha"), (2, "Beta"), (3, "Gamma")])
 
     def test_scan_caps(self):
         import asyncio
@@ -597,6 +655,150 @@ class UlpHuntTests(unittest.TestCase):
         self.assertIn("412 MB", lines[0])
         self.assertIn("12-21", lines[0])
         self.assertTrue(lines[14].startswith("#15  C15 · f15.ulp · "))
+
+    def test_scan_batch_progress_order(self):
+        import asyncio
+        import ulp_hunt
+        cs = [self._Chat(i, f"C{i}") for i in (1, 2, 3, 4)]
+        docs = {i: [self._Msg(100 + i, self._Doc(f"x{i}.ulp", 10), 1732300000)]
+                for i in (1, 2, 3, 4)}
+        client = self._FakeClient([self._Dlg(c) for c in cs], docs)
+        seen = []
+        async def progress(done, title):
+            seen.append((done, title))
+        hits = asyncio.run(ulp_hunt.scan(client, "ulp", progress=progress,
+                                          batch=2, doc_filter=42))
+        self.assertEqual([(h["chat_id"], h["msg_id"]) for h in hits],
+                         [(1, 101), (2, 102), (3, 103), (4, 104)],
+                         "dialog order preserved across parallel batches")
+        self.assertEqual(seen, [(2, "C2"), (4, "C4")],
+                         "progress fires per batch, at the batch's last chat")
+
+    def test_scan_batch_failure_isolation(self):
+        import asyncio
+        import ulp_hunt
+        cs = [self._Chat(i, f"C{i}") for i in (1, 2, 3)]
+        docs = {1: [self._Msg(11, self._Doc("a.ulp", 10), 1732300000)],
+                3: [self._Msg(31, self._Doc("c.ulp", 10), 1732300000)]}
+        client = self._FakeClient([self._Dlg(c) for c in cs], docs,
+                                   broken_chats=(2,))
+        hits = asyncio.run(ulp_hunt.scan(client, "ulp", batch=3, doc_filter=42))
+        self.assertEqual([(h["chat_id"], h["msg_id"]) for h in hits],
+                         [(1, 11), (3, 31)],
+                         "a broken chat inside a batch must not abort siblings")
+
+    def test_resolve_chat_arg(self):
+        import ulp_hunt
+        self.assertEqual(
+            ulp_hunt.resolve_chat_arg("https://t.me/c/4363569216"),
+            ["-1004363569216", "4363569216"],
+            "channel links resolve via the -100 form first")
+        self.assertEqual(ulp_hunt.resolve_chat_arg("4363569216"),
+                         ["-1004363569216", "4363569216"])
+        self.assertEqual(ulp_hunt.resolve_chat_arg("-1004363569216"),
+                         ["-1004363569216"])
+        self.assertEqual(ulp_hunt.resolve_chat_arg("@someuser"), ["@someuser"])
+        self.assertEqual(ulp_hunt.resolve_chat_arg("   "), [])
+
+    def test_scan_chat(self):
+        import asyncio
+        import ulp_hunt
+        ch = self._Chat(-1004363569216, "ULP Channel")
+        docs = {-1004363569216:
+                [self._Msg(5, self._Doc("fresh.ulp", 100), 1732300000)]}
+        client = self._FakeClient([], docs, chats={"-1004363569216": ch})
+        hits = asyncio.run(ulp_hunt.scan_chat(client, "4363569216",
+                                              doc_filter=42))
+        self.assertEqual(
+            [(h["chat_id"], h["msg_id"], h["chat_title"]) for h in hits],
+            [(-1004363569216, 5, "ULP Channel")],
+            "bare channel id resolves via its -100 form")
+
+    def test_scan_chat_not_found(self):
+        import asyncio
+        import ulp_hunt
+        client = self._FakeClient([], {}, broken_refs=("x",))
+        with self.assertRaises(RuntimeError):
+            asyncio.run(ulp_hunt.scan_chat(client, "x", doc_filter=42))
+
+    def test_scan_extras_isolation(self):
+        import asyncio
+        import ulp_hunt
+        good = self._Chat(-1001, "Good")
+        docs = {-1001: [self._Msg(1, self._Doc("g.ulp", 10), 1732300000)]}
+        client = self._FakeClient([], docs,
+                                   chats={"-1001": good, "999": self._Chat(999, "Ghost")},
+                                   broken_refs=("999",))
+        hits = asyncio.run(ulp_hunt.scan_extras(
+            client, ["1", "999"], doc_filter=42))
+        self.assertEqual([(h["chat_id"], h["msg_id"]) for h in hits],
+                         [(-1001, 1)],
+                         "an unresolvable extra ref is skipped, not fatal")
+
+    def test_extra_chats_env(self):
+        import ulp_hunt
+        old = os.environ.get("HUNT_EXTRA_CHATS")
+        try:
+            os.environ.pop("HUNT_EXTRA_CHATS", None)
+            self.assertEqual(ulp_hunt.extra_chats(), ["4363569216"],
+                             "owner's ULP channel is pinned by default")
+            os.environ["HUNT_EXTRA_CHATS"] = "a, b , a,, c"
+            self.assertEqual(ulp_hunt.extra_chats(), ["a", "b", "c"])
+            os.environ["HUNT_EXTRA_CHATS"] = " "
+            self.assertEqual(ulp_hunt.extra_chats(), [])
+        finally:
+            if old is None:
+                os.environ.pop("HUNT_EXTRA_CHATS", None)
+            else:
+                os.environ["HUNT_EXTRA_CHATS"] = old
+
+    def test_merge_hits_dedupe(self):
+        import ulp_hunt
+        h1 = {"chat_id": 1, "chat_title": "A", "msg_id": 11, "name": "a.ulp",
+              "size": 100, "date_ts": 1732300000}
+        h1b = dict(h1)          # same origin, different dict
+        h2 = dict(h1, chat_id=2, chat_title="B", msg_id=21, name="b.ulp")
+        out = ulp_hunt.merge_hits([h1], [h1b, h2])
+        self.assertEqual([(h["chat_id"], h["msg_id"]) for h in out],
+                         [(1, 11), (2, 21)],
+                         "duplicate origin kept once, order preserved")
+        self.assertIs(out[0], h1, "first occurrence wins")
+
+    def test_origin_of_and_select_new_hits(self):
+        import ulp_hunt
+        hits = [
+            {"chat_id": 1, "msg_id": 11, "name": "a.ulp", "size": 100,
+             "date_ts": 1, "chat_title": "A"},
+            {"chat_id": 1, "msg_id": 12, "name": "b.ulp", "size": 200,
+             "date_ts": 2, "chat_title": "A"},
+            {"chat_id": 2, "msg_id": 21, "name": "big.ulp",
+             "size": 10 * 1024 * 1024, "date_ts": 3, "chat_title": "B"},
+            {"chat_id": 2, "msg_id": 22, "name": "c.ulp", "size": 5,
+             "date_ts": 4, "chat_title": "B"},
+        ]
+        known = {ulp_hunt.origin_of(hits[0])}
+        out = ulp_hunt.select_new_hits(hits, known, max_files=2, max_mb=1)
+        self.assertEqual([h["msg_id"] for h in out], [12, 22],
+                         "known origin dropped, >1MB skipped, cap 2 kept")
+        out2 = ulp_hunt.select_new_hits(hits, set(), max_files=99, max_mb=999)
+        self.assertEqual([h["msg_id"] for h in out2], [11, 12, 21, 22],
+                         "order preserved with no caps")
+
+    def test_scan_all_merges_extras(self):
+        import asyncio
+        import ulp_hunt
+        dlg = self._Chat(1, "Dlg")
+        extra = self._Chat(-1001, "Extra")
+        docs = {1: [self._Msg(1, self._Doc("d.ulp", 10), 1732300000)],
+                -1001: [self._Msg(2, self._Doc("e.ulp", 10), 1732300001)]}
+        client = self._FakeClient([self._Dlg(dlg)], docs,
+                                   chats={"-1001": extra})
+        hits = asyncio.run(ulp_hunt.scan_all(client, "ulp",
+                                              doc_filter=42,
+                                              extras=["1"]))
+        self.assertEqual([(h["chat_id"], h["msg_id"]) for h in hits],
+                         [(1, 1), (-1001, 2)],
+                         "dialogs first, extras after, deduped by origin")
 
 
 if __name__ == "__main__":

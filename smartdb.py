@@ -139,13 +139,23 @@ _SCHEMA = (
     CREATE TABLE IF NOT EXISTS stored_ulp (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id     INTEGER NOT NULL,
-        name        TEXT NOT NULL,
+        name        TEXT    NOT NULL,
         size        INTEGER NOT NULL,
-        path        TEXT NOT NULL,
-        created_at  REAL NOT NULL
+        path        TEXT    NOT NULL,
+        created_at  REAL    NOT NULL,
+        origin      TEXT
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_stored_ulp_user ON stored_ulp(user_id, created_at)",
+    # Per-chat dedupe ledger for the ULP auto-hunt: a file already seen
+    # stays marked even after its stored_ulp row is FIFO-evicted, so it
+    # is never re-downloaded on the next hourly pass. Rows are tiny.
+    """
+    CREATE TABLE IF NOT EXISTS hunt_seen (
+        origin    TEXT PRIMARY KEY,
+        seen_at   REAL NOT NULL
+    )
+    """,
 )
 
 
@@ -156,6 +166,14 @@ def _apply_pragmas(conn: sqlite3.Connection) -> None:
         except sqlite3.DatabaseError:
             # journal_mode=WAL can refuse on read-only media — keep going.
             pass
+
+
+def _migrate_stored_ulp(conn: sqlite3.Connection) -> None:
+    """One-time: pre-origin production DBs (existing /data/keys.db) lack
+    the stored_ulp.origin column. New DBs already have it from _SCHEMA."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(stored_ulp)").fetchall()}
+    if "origin" not in cols:
+        conn.execute("ALTER TABLE stored_ulp ADD COLUMN origin TEXT")
 
 
 def connect(path: str | None = None) -> sqlite3.Connection:
@@ -177,6 +195,7 @@ def connect(path: str | None = None) -> sqlite3.Connection:
             if not _initialised:
                 for sql in _SCHEMA:
                     conn.execute(sql)
+                _migrate_stored_ulp(conn)
                 conn.commit()
                 _initialised = True
     _local.conn = conn
@@ -189,6 +208,7 @@ def init(db: str | None = None) -> None:
     conn = connect(db)
     for sql in _SCHEMA:
         conn.execute(sql)
+    _migrate_stored_ulp(conn)
     conn.commit()
 
 
@@ -359,13 +379,15 @@ def delete_session(user_id: int) -> None:
 # ── stored ULP files (archived to /data when an extraction session finishes) ─
 
 def ulp_store_add(user_id: int, name: str, size: int, path: str,
-                  created_at: float | None = None) -> int:
+                  created_at: float | None = None,
+                  origin: str | None = None) -> int:
     conn = connect()
     cur = conn.execute(
-        "INSERT INTO stored_ulp(user_id, name, size, path, created_at)"
-        " VALUES(?,?,?,?,?)",
+        "INSERT INTO stored_ulp(user_id, name, size, path, created_at, origin)"
+        " VALUES(?,?,?,?,?,?)",
         (int(user_id), name, int(size), path,
-         created_at if created_at is not None else time.time()),
+         created_at if created_at is not None else time.time(),
+         origin),
     )
     conn.commit()
     return int(cur.lastrowid)
@@ -411,6 +433,30 @@ def ulp_store_delete(row_id: int) -> None:
     conn = connect()
     conn.execute("DELETE FROM stored_ulp WHERE id=?", (int(row_id),))
     conn.commit()
+
+
+def ulp_store_known_origins() -> set[str]:
+    """Origin keys (tg:<chat_id>:<msg_id>) currently archived in stored_ulp."""
+    rows = connect().execute(
+        "SELECT origin FROM stored_ulp WHERE origin IS NOT NULL"
+    ).fetchall()
+    return {r["origin"] for r in rows}
+
+
+def hunt_seen_add(origin: str) -> None:
+    conn = connect()
+    conn.execute(
+        "INSERT OR IGNORE INTO hunt_seen(origin, seen_at) VALUES(?,?)",
+        (origin, time.time()),
+    )
+    conn.commit()
+
+
+def hunt_seen_all() -> set[str]:
+    """Every origin the auto-hunt has ever handled — survives FIFO eviction,
+    so an evicted file is not re-downloaded on the next hourly pass."""
+    rows = connect().execute("SELECT origin FROM hunt_seen").fetchall()
+    return {r["origin"] for r in rows}
 
 
 # ── snipe jobs ───────────────────────────────────────────────────────────────

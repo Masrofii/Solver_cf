@@ -8,8 +8,11 @@ not pass an explicit doc_filter — so this module imports cleanly in the
 offline test process, where `import pyrogram` would need an event loop.
 
 Caps (env, flood safety):
-  HUNT_MAX_CHATS          max dialogs scanned     (default 100)
-  HUNT_MAX_DOCS_PER_CHAT  max docs per chat       (default 50)
+  HUNT_MAX_CHATS          max dialogs scanned        (default 100)
+  HUNT_MAX_DOCS_PER_CHAT  max docs per chat          (default 50)
+  HUNT_SCAN_BATCH         chats searched in parallel (default 8)
+  HUNT_EXTRA_CHATS        comma-separated chat refs always included
+                          (default: owner's main ULP channel)
 """
 
 import asyncio
@@ -32,6 +35,29 @@ def _cap_docs() -> int:
     return int(os.environ.get("HUNT_MAX_DOCS_PER_CHAT", "50"))
 
 
+def _cap_batch() -> int:
+    return int(os.environ.get("HUNT_SCAN_BATCH", "8"))
+
+
+def extra_chats() -> list[str]:
+    """Extra chat refs (id / -100 id / @username / t.me/c link) that are
+    ALWAYS included in hunts, on top of the dialogs list — quiet channels
+    the dialogs view has dropped stay reachable.
+
+    Comma-separated HUNT_EXTRA_CHATS env; default = the owner's main ULP
+    channel (his own private bot, so a hardcoded default is acceptable and
+    keeps the setup lazy-friendly)."""
+    raw = os.environ.get("HUNT_EXTRA_CHATS", "4363569216")
+    seen: set[str] = set()
+    out: list[str] = []
+    for ref in raw.split(","):
+        ref = ref.strip()
+        if ref and ref not in seen:
+            seen.add(ref)
+            out.append(ref)
+    return out
+
+
 def match_name(name: str, pattern: str = "ulp") -> bool:
     """Case-insensitive substring match on a document file name."""
     return pattern.lower() in (name or "").lower()
@@ -41,9 +67,14 @@ async def scan(client, pattern: str = "ulp",
                limit_chats: Optional[int] = None,
                limit_docs: Optional[int] = None,
                progress: Optional[Callable[[int, str], Awaitable[None]]] = None,
-               doc_filter=None) -> list[dict]:
+               doc_filter=None,
+               batch: Optional[int] = None) -> list[dict]:
     """Scan the account's dialogs (newest-first, as Telegram returns them)
     for document files whose name matches `pattern`.
+
+    Chats are searched in parallel batches (default 8; the user client runs
+    with 64 workers), so a full 100-chat scan takes ~20-40 s instead of
+    minutes. Hit order stays dialog-order (newest-first).
 
     Returns hit dicts:
       {chat_id, chat_title, msg_id, name, size, date_ts}
@@ -57,16 +88,16 @@ async def scan(client, pattern: str = "ulp",
 
     cap_chats = limit_chats if limit_chats is not None else _cap_chats()
     cap_docs = limit_docs if limit_docs is not None else _cap_docs()
+    cap_batch = batch if batch is not None else _cap_batch()
+    cap_batch = max(1, cap_batch)
 
-    hits: list[dict] = []
-    seen = 0
-    async for dlg in client.get_dialogs(limit=cap_chats):
-        seen += 1
-        chat = dlg.chat
-        cid = chat.id
-        title = (getattr(chat, "title", None)
-                 or getattr(chat, "username", None)
-                 or str(cid))
+    dialogs = [d async for d in client.get_dialogs(limit=cap_chats)]
+    n = len(dialogs)
+
+    async def _one(dlg) -> list[dict]:
+        cid = dlg.chat.id
+        title = _chat_title(dlg)
+        out: list[dict] = []
         try:
             async for m in client.search_messages(cid, filter=doc_filter,
                                                   limit=cap_docs):
@@ -77,7 +108,7 @@ async def scan(client, pattern: str = "ulp",
                     continue
                 d = m.date
                 date_ts = d.timestamp() if hasattr(d, "timestamp") else d
-                hits.append({
+                out.append({
                     "chat_id": cid,
                     "chat_title": title,
                     "msg_id": m.id,
@@ -87,10 +118,170 @@ async def scan(client, pattern: str = "ulp",
                 })
         except Exception as exc:
             logger.debug("hunt: chat %s (%s) skipped: %s", cid, title, exc)
+        return out
+
+    per_chat: list[Optional[list]] = [None] * n
+    for start in range(0, n, cap_batch):
+        group = dialogs[start:start + cap_batch]
+        results = await asyncio.gather(*[_one(d) for d in group])
+        per_chat[start:start + len(group)] = results
+        done = start + len(group)
         if progress:
-            await progress(seen, title)
-        await asyncio.sleep(0.2)
+            await progress(done, _chat_title(dialogs[done - 1]))
+
+    hits: list[dict] = []
+    for res in per_chat:
+        hits.extend(res or [])
     return hits
+
+
+def _chat_title(dlg) -> str:
+    chat = dlg.chat
+    return (getattr(chat, "title", None)
+            or getattr(chat, "username", None)
+            or str(chat.id))
+
+
+_C_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)")
+
+
+def resolve_chat_arg(ref: str) -> list[str]:
+    """Turn an owner-typed chat reference into candidate peer refs,
+    most-likely first:
+      '4363569216'                  → ['-1004363569216', '4363569216']
+      'https://t.me/c/4363569216'  → ['-1004363569216', '4363569216']
+      '-1004363569216' / '@user'  → as-is
+    (A positive 32-bit id that is really a channel resolves under its
+    -100… form first; plain user/chat ids fall through to the raw form.)"""
+    s = (ref or "").strip()
+    if not s:
+        return []
+    m = _C_LINK.search(s)
+    if m:
+        cid = m.group(1)
+        return [f"-100{cid}", cid]
+    if re.fullmatch(r"\d+", s):
+        return [f"-100{s}", s]
+    return [s]
+
+
+async def scan_chat(client, ref: str, pattern: str = "ulp",
+                    limit_docs: Optional[int] = None,
+                    doc_filter=None) -> list[dict]:
+    """Scan ONE chat/channel directly (by id, -100 id, @username or
+    t.me/c/<id> link) — bypasses the dialog list, so quiet channels the
+    dialogs view has dropped are still reachable.
+
+    Returns the same hit dicts as scan(). Raises RuntimeError if the
+    chat cannot be resolved.
+    """
+    if doc_filter is None:
+        from pyrogram import enums
+        doc_filter = enums.MessagesFilter.DOCUMENT
+
+    cap_docs = limit_docs if limit_docs is not None else _cap_docs()
+    last_exc: Exception | None = None
+    for cand in resolve_chat_arg(ref):
+        try:
+            chat = await client.get_chat(cand)
+        except Exception as exc:
+            last_exc = exc
+            continue
+        title = (getattr(chat, "title", None)
+                 or getattr(chat, "username", None)
+                 or str(chat.id))
+        hits: list[dict] = []
+        async for m in client.search_messages(chat.id, filter=doc_filter,
+                                               limit=cap_docs):
+            doc = getattr(m, "document", None)
+            if doc is None:
+                continue
+            if not match_name(getattr(doc, "file_name", ""), pattern):
+                continue
+            d = m.date
+            date_ts = d.timestamp() if hasattr(d, "timestamp") else d
+            hits.append({
+                "chat_id": chat.id,
+                "chat_title": title,
+                "msg_id": m.id,
+                "name": getattr(doc, "file_name", ""),
+                "size": int(getattr(doc, "file_size", 0) or 0),
+                "date_ts": date_ts,
+            })
+        return hits
+    raise RuntimeError(f"chat not found ({ref!r}): {last_exc}")
+
+
+def origin_of(hit: dict) -> str:
+    """Stable dedupe key for a hit: tg:<chat_id>:<msg_id>."""
+    return f"tg:{hit['chat_id']}:{hit['msg_id']}"
+
+
+def select_new_hits(hits: list[dict], known_origins: set,
+                    max_files: int, max_mb: int) -> list[dict]:
+    """Pure selection for the auto-hunt: drop already-archived origins,
+    skip oversized files, cap the run. Order preserved."""
+    out: list[dict] = []
+    for h in hits:
+        o = origin_of(h)
+        if o in known_origins:
+            continue
+        if h.get("size", 0) > max_mb * 1_048_576:
+            logger.info("hunt: skip %s (%.0f MB > cap %d MB)",
+                        h.get("name"), h.get("size", 0) / 1_048_576, max_mb)
+            continue
+        out.append(h)
+        if len(out) >= max_files:
+            break
+    return out
+
+
+async def scan_extras(client, refs: list[str], pattern: str = "ulp",
+                      limit_docs: Optional[int] = None,
+                      doc_filter=None) -> list[dict]:
+    """Scan each extra chat ref directly (see extra_chats()); a ref that
+    cannot be resolved or searched is skipped, never aborts the run."""
+    hits: list[dict] = []
+    for ref in refs:
+        try:
+            hits.extend(await scan_chat(client, ref, pattern, limit_docs,
+                                        doc_filter))
+        except Exception as exc:
+            logger.debug("hunt: extra chat %s skipped: %s", ref, exc)
+    return hits
+
+
+def merge_hits(*groups: list[dict]) -> list[dict]:
+    """Concatenate hit groups, dropping duplicate origins, order kept."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for g in groups:
+        for h in g:
+            o = origin_of(h)
+            if o not in seen:
+                seen.add(o)
+                out.append(h)
+    return out
+
+
+async def scan_all(client, pattern: str = "ulp",
+                   limit_chats: Optional[int] = None,
+                   limit_docs: Optional[int] = None,
+                   progress: Optional[Callable[[int, str], Awaitable[None]]] = None,
+                   doc_filter=None,
+                   batch: Optional[int] = None,
+                   extras: Optional[list[str]] = None) -> list[dict]:
+    """Dialog scan + extra-channel scan, deduped by origin. The full
+    'hunt everything reachable' pass used by /hunt and the auto-hunt."""
+    groups: list[list[dict]] = [
+        await scan(client, pattern, limit_chats, limit_docs, progress,
+                   doc_filter, batch)
+    ]
+    refs = extras if extras is not None else extra_chats()
+    if refs:
+        groups.append(await scan_extras(client, refs, pattern, limit_docs,
+                                        doc_filter))
+    return merge_hits(*groups)
 
 
 async def fetch(client, hit: dict, dest_dir: str) -> str:

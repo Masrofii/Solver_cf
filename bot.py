@@ -878,7 +878,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     )
     if is_admin(uid):
         text += (
-            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump /hunt\n"
+            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump /hunt /huntc\n"
         )
     if msg:
         try:
@@ -1264,7 +1264,8 @@ async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         try:
             local = await ulp_hunt.fetch(client, hit, work)
             rec = await asyncio.to_thread(ulp_store.store_ulp, uid, local,
-                                          hit["name"])
+                                          hit["name"],
+                                          origin=ulp_hunt.origin_of(hit))
             if not rec.get("stored"):
                 await status.edit_text(
                     f"⚠️ Downloaded #{idx} but not archived "
@@ -1312,7 +1313,7 @@ async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 pass
 
     try:
-        hits = await ulp_hunt.scan(client, pattern, progress=progress)
+        hits = await ulp_hunt.scan_all(client, pattern, progress=progress)
     except Exception as exc:
         logger.warning("hunt scan failed: %s", exc)
         await status.edit_text(f"❌ Scan failed: {exc}")
@@ -1330,6 +1331,136 @@ async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lines.append(f"… and {len(hits) - 15} more "
                      f"(indexes still valid for /hunt)")
     await status.edit_text("\n".join(lines))
+
+
+async def cmd_huntc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/huntc <chat-id | @username | t.me/c/id> [pattern] — admin: scan ONE
+    chat/channel directly (bypasses the dialogs list, so quiet channels the
+    dialogs view has dropped are still reachable). Hits land in the same
+    fetch list as /hunt → /hunt <n> pulls them into ULP storage."""
+    if not await _require_admin(update):
+        return
+    args = (update.message.text or "").split()
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: /huntc <chat-id | @username | t.me/c/…> [pattern]\n"
+            "e.g. /huntc 4363569216   or   /huntc https://t.me/c/4363569216")
+        return
+    ref = args[1]
+    pattern = args[2] if len(args) >= 3 else "ulp"
+    from tg_downloader import _get_user_client
+    client = await _get_user_client(None)
+    if client is None:
+        await update.message.reply_text(
+            "❌ No user session available — add the TELEGRAM_USER_SESSION "
+            "env var (owner session), then retry.")
+        return
+    status = await update.message.reply_text(
+        f"🔎 Scanning {ref} for '{pattern}'…")
+    try:
+        hits = await ulp_hunt.scan_chat(client, ref, pattern)
+    except Exception as exc:
+        logger.warning("huntc scan failed: %s", exc)
+        await status.edit_text(f"❌ Scan failed: {exc}")
+        return
+    ctx.user_data["_hunt_results"] = hits
+    if not hits:
+        await status.edit_text(
+            f"🔎 No document matching '{pattern}' in {ref}.")
+        return
+    lines = [f"🔎 {len(hits)} found in {ref} · fetch: /hunt <n>", ""]
+    lines += ulp_hunt.format_hits(hits)
+    if len(hits) > 15:
+        lines.append(f"… and {len(hits) - 15} more "
+                     f"(indexes still valid for /hunt)")
+    await status.edit_text("\n".join(lines))
+
+
+# ── hourly auto-hunt (owner feature): archive NEW ULP files on their own ──
+
+def _auto_hunt_owner_uid() -> int:
+    try:
+        return int(os.environ.get("OWNER_ID", "8319534224") or 8319534224)
+    except ValueError:
+        return 8319534224
+
+
+async def auto_hunt_run(bot) -> None:
+    """One auto-hunt pass: scan the newest N chats + the pinned ULP
+    channels (HUNT_EXTRA_CHATS), archive every ULP file not seen before,
+    and ping the owner only when something new landed."""
+    from tg_downloader import _get_user_client
+    if os.environ.get("HUNT_AUTO_ENABLE", "1") == "0":
+        return
+    client = await _get_user_client(None)
+    if client is None:
+        logger.info("auto-hunt: no user session — skipping")
+        return
+    pattern = os.environ.get("HUNT_PATTERN", "ulp")
+    limit_chats = int(os.environ.get("HUNT_AUTO_CHATS", "30"))
+    max_files = int(os.environ.get("HUNT_AUTO_MAX_FILES", "5"))
+    max_mb = int(os.environ.get("HUNT_AUTO_MAX_MB", "4096"))
+
+    try:
+        hits = await ulp_hunt.scan_all(client, pattern, limit_chats=limit_chats)
+    except Exception as exc:
+        logger.warning("auto-hunt scan failed: %s", exc)
+        return
+    known = await asyncio.to_thread(ulp_store.known_origins)
+    fresh = ulp_hunt.select_new_hits(hits, known, max_files, max_mb)
+    if not fresh:
+        logger.info("auto-hunt: %d hits, nothing new", len(hits))
+        return
+
+    uid = _auto_hunt_owner_uid()
+    work = tempfile.mkdtemp(prefix="autohunt_")
+    archived: list[tuple[dict, dict]] = []
+    try:
+        for h in fresh:
+            try:
+                local = await ulp_hunt.fetch(client, h, work)
+                rec = await asyncio.to_thread(
+                    ulp_store.store_ulp, uid, local, h["name"],
+                    origin=ulp_hunt.origin_of(h))
+                if rec.get("stored"):
+                    archived.append((h, rec))
+                else:
+                    logger.warning("auto-hunt: %s not archived (%s)",
+                                   h["name"], rec.get("reason"))
+            except Exception as exc:
+                logger.warning("auto-hunt: fetch %s failed: %s",
+                               h.get("name"), exc)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    if archived:
+        lines = ["📦 Auto-hunt · "
+                 f"{len(archived)} new ULP{'s' if len(archived) != 1 else ''} "
+                 "archived:", ""]
+        for h, rec in archived:
+            lines.append(
+                f"• {h['name']} ({rec['size'] / 1_048_576:,.0f} MB) → "
+                f"#{rec['id']}"
+            )
+        lines.append("\nAll: /dumps · pull one: /getdump <id>")
+        try:
+            await bot.send_message(uid, "\n".join(lines))
+        except Exception as exc:
+            logger.warning("auto-hunt: owner ping failed: %s", exc)
+    logger.info("auto-hunt: %d/%d fresh archived", len(archived), len(fresh))
+
+
+async def auto_hunt_loop(bot) -> None:
+    """Hourly auto-hunt — files just appear in /dumps by themselves.
+    First pass 60 s after start; then every HUNT_AUTO_INTERVAL seconds
+    (default 3600). Runs are strictly sequential, so they can't overlap."""
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await auto_hunt_run(bot)
+        except Exception:
+            logger.exception("auto-hunt pass failed")
+        await asyncio.sleep(int(os.environ.get("HUNT_AUTO_INTERVAL", "3600")))
 
 
 async def cmd_lock(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -4108,6 +4239,7 @@ def main():
     app.add_handler(CommandHandler("dumps",        cmd_dumps))
     app.add_handler(CommandHandler("getdump",      cmd_getdump))
     app.add_handler(CommandHandler("hunt",         cmd_hunt))
+    app.add_handler(CommandHandler("huntc",        cmd_huntc))
     app.add_handler(CommandHandler("lock",        cmd_lock))
     app.add_handler(CommandHandler("unlock",      cmd_unlock))
     app.add_handler(CommandHandler("broadcast",   cmd_broadcast))
@@ -4126,6 +4258,7 @@ def main():
             logger.info("Bot username set: @%s", me.username)
         asyncio.create_task(warmup_client())   # warm up MTProto in background
         asyncio.create_task(payment_poller(application))   # auto-activate crypto payments
+        asyncio.create_task(auto_hunt_loop(application.bot))   # hourly ULP auto-archive
         try:
             import health
             asyncio.create_task(health.serve())   # HTTP health check when PORT is set
