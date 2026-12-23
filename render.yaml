@@ -62,7 +62,8 @@ services:
       # ULP hunt: scans the owner's own Telegram account for ULP files.
       # /hunt (manual) + auto-hunt (default: every 10 min) archives EVERY
       # new file to /dumps — unlimited, parallel downloads, rotates the
-      # 30 least-recently-checked chats, per-chat since-timestamp watermark.
+      # 30 least-recently-checked chats, per-chat since-timestamp watermark,
+      # never scans the bot's own 1:1 bot chats (HUNT_EXCLUDE_BOTS).
       # HUNT_EXTRA_CHATS: comma-separated chat ids/links always included —
       # pinned ULP channels stay reachable even when quiet (default: 4363569216).
       - key: HUNT_EXTRA_CHATS
@@ -81,3 +82,9 @@ services:
         value: "4"
       - key: HUNT_AUTO_MAX_MB
         value: "4096"
+      - key: HUNT_EXCLUDE_BOTS
+        value: "1"   # skip 1:1 bot chats (the bot's own output) in dialog scans
+      - key: HUNT_EXCLUDE_CHATS
+        value: ""   # comma-separated chat ids to always skip in dialog scans
+      - key: HUNT_MIN_MB
+        value: "0.1"   # stubs under 100 KB are dropped

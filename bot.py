@@ -1318,6 +1318,8 @@ async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         logger.warning("hunt scan failed: %s", exc)
         await status.edit_text(f"❌ Scan failed: {exc}")
         return
+    hits = ulp_hunt.filter_min_size(
+        hits, float(os.environ.get("HUNT_MIN_MB", "0.1")))
     ctx.user_data["_hunt_results"] = hits
     if not hits:
         await status.edit_text(
@@ -1363,6 +1365,8 @@ async def cmd_huntc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         logger.warning("huntc scan failed: %s", exc)
         await status.edit_text(f"❌ Scan failed: {exc}")
         return
+    hits = ulp_hunt.filter_min_size(
+        hits, float(os.environ.get("HUNT_MIN_MB", "0.1")))
     ctx.user_data["_hunt_results"] = hits
     if not hits:
         await status.edit_text(
@@ -1413,6 +1417,9 @@ async def auto_hunt_run(bot) -> None:
     # ── 1. rotation: the 30 least-recently-checked dialogs of the pool ──
     try:
         dialogs = [d async for d in client.get_dialogs(limit=pool)]
+        # the bot must not hunt itself: drop 1:1 bot chats (its own
+        # output) from the rotation pool
+        dialogs = [d for d in dialogs if not ulp_hunt.is_excluded_chat(d.chat)]
     except Exception as exc:
         logger.warning("auto-hunt: dialogs fetch failed: %s", exc)
         return
@@ -1461,7 +1468,9 @@ async def auto_hunt_run(bot) -> None:
 
     # ── 4. archive the new ones ──
     known = await asyncio.to_thread(ulp_store.known_origins)
-    fresh = ulp_hunt.select_new_hits(hits, known, max_files, max_mb)
+    min_mb = float(os.environ.get("HUNT_MIN_MB", "0.1"))
+    fresh = ulp_hunt.select_new_hits(hits, known, max_files, max_mb,
+                                     min_mb=min_mb)
     if not fresh:
         logger.info("auto-hunt: %d new msgs scanned, nothing to archive",
                     len(hits))

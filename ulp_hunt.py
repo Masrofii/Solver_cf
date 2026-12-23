@@ -69,6 +69,38 @@ def match_name(name: str, pattern: str = "ulp") -> bool:
     return pattern.lower() in (name or "").lower()
 
 
+def is_excluded_chat(chat) -> bool:
+    """Dialog-scan exclusion ("the bot must not search itself"):
+    - 1:1 BOT chats are skipped by default (HUNT_EXCLUDE_BOTS=0 to keep
+      them) — their DM files are usually the bot's own output;
+    - ids in HUNT_EXCLUDE_CHATS (comma-separated) are always skipped.
+    Direct scans (HUNT_EXTRA_CHATS /huntc) are unaffected — that is an
+    explicit owner request.
+    Handles both raw string types (fakes/tests) and pyrogram's
+    ChatType enum (live clients, where chat.type is ChatType.BOT)."""
+    if os.environ.get("HUNT_EXCLUDE_BOTS", "1") != "0":
+        ctype = getattr(chat, "type", None)
+        if ctype is not None:
+            if isinstance(ctype, str):
+                is_bot = ctype.lower() == "bot"
+            else:
+                is_bot = getattr(ctype, "name", None) == "BOT"
+            if is_bot:
+                return True
+    ids = {s.strip() for s in
+           os.environ.get("HUNT_EXCLUDE_CHATS", "").split(",") if s.strip()}
+    return str(getattr(chat, "id", "")) in ids
+
+
+def filter_min_size(hits: list[dict], min_mb: float) -> list[dict]:
+    """Drop stub/placeholder files below min_mb (default 0.1 = 100 KB) —
+    0-byte 'ULP' stubs are noise, not files worth archiving."""
+    if min_mb <= 0:
+        return list(hits)
+    floor = min_mb * 1_048_576
+    return [h for h in hits if h.get("size", 0) >= floor]
+
+
 async def scan(client, pattern: str = "ulp",
                limit_chats: Optional[int] = None,
                limit_docs: Optional[int] = None,
@@ -98,6 +130,7 @@ async def scan(client, pattern: str = "ulp",
     cap_batch = max(1, cap_batch)
 
     dialogs = [d async for d in client.get_dialogs(limit=cap_chats)]
+    dialogs = [d for d in dialogs if not is_excluded_chat(d.chat)]
     n = len(dialogs)
 
     async def _one(dlg) -> list[dict]:
@@ -230,19 +263,30 @@ def origin_of(hit: dict) -> str:
 
 
 def select_new_hits(hits: list[dict], known_origins: set,
-                    max_files: Optional[int], max_mb: int) -> list[dict]:
+                    max_files: Optional[int], max_mb: int,
+                    min_mb: float = 0.0) -> list[dict]:
     """Pure selection for the auto-hunt: drop already-archived origins,
-    skip oversized files, cap the run. Order preserved.
+    skip files outside [min_mb, max_mb], dedupe same-name same-size
+    reposts within the pass, cap the run. Order preserved.
     max_files=0/None → no cap (process everything new)."""
     out: list[dict] = []
+    seen_ns: set = set()
+    floor = min_mb * 1_048_576
     for h in hits:
         o = origin_of(h)
         if o in known_origins:
             continue
-        if h.get("size", 0) > max_mb * 1_048_576:
+        size = h.get("size", 0)
+        if size > max_mb * 1_048_576:
             logger.info("hunt: skip %s (%.0f MB > cap %d MB)",
-                        h.get("name"), h.get("size", 0) / 1_048_576, max_mb)
+                        h.get("name"), size / 1_048_576, max_mb)
             continue
+        if size < floor:
+            continue
+        ns = (h.get("name", "").lower(), size)
+        if ns in seen_ns:
+            continue
+        seen_ns.add(ns)
         out.append(h)
         if max_files and len(out) >= max_files:
             break
@@ -361,6 +405,7 @@ async def scan_recent(client, limit_chats: Optional[int] = None,
     cap_batch = max(1, batch if batch is not None else _cap_batch())
 
     dialogs = [d async for d in client.get_dialogs(limit=cap_chats)]
+    dialogs = [d for d in dialogs if not is_excluded_chat(d.chat)]
     n = len(dialogs)
 
     async def _one(dlg) -> list[dict]:

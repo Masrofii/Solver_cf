@@ -802,6 +802,94 @@ class UlpHuntTests(unittest.TestCase):
         self.assertEqual([h["msg_id"] for h in out], [1, 2, 3, 4, 5, 6],
                          "unlimited: all new hits kept, oversized skipped")
 
+    def test_is_excluded_chat(self):
+        """The bot must not search itself: 1:1 bot chats are excluded by
+        default; HUNT_EXCLUDE_BOTS=0 re-enables; HUNT_EXCLUDE_CHATS lists
+        ids to skip."""
+        import os
+        import ulp_hunt
+        keys = ("HUNT_EXCLUDE_BOTS", "HUNT_EXCLUDE_CHATS")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+
+            class C:
+                def __init__(self, cid, ctype=None):
+                    self.id = cid
+                    if ctype is not None:
+                        self.type = ctype
+
+            self.assertTrue(ulp_hunt.is_excluded_chat(C(7, "bot")),
+                            "1:1 bot chats excluded by default")
+            self.assertFalse(ulp_hunt.is_excluded_chat(C(8, "channel")))
+            self.assertFalse(ulp_hunt.is_excluded_chat(C(9, "private")))
+            self.assertFalse(ulp_hunt.is_excluded_chat(C(10)),
+                             "no type attr (fakes/legacy) → kept")
+
+            class EnumLike:      # pyrogram ChatType enum shape
+                def __init__(self, name):
+                    self.name = name
+            self.assertTrue(
+                ulp_hunt.is_excluded_chat(C(71, EnumLike("BOT"))),
+                "pyrogram ChatType enum (name=BOT) excluded live")
+            self.assertFalse(
+                ulp_hunt.is_excluded_chat(C(72, EnumLike("CHANNEL"))))
+            os.environ["HUNT_EXCLUDE_BOTS"] = "0"
+            self.assertFalse(ulp_hunt.is_excluded_chat(C(7, "bot")))
+            os.environ.pop("HUNT_EXCLUDE_BOTS")
+            os.environ["HUNT_EXCLUDE_CHATS"] = "11, 12 , 11"
+            self.assertTrue(ulp_hunt.is_excluded_chat(C(11)))
+            self.assertTrue(ulp_hunt.is_excluded_chat(C(12, "bot")))
+            self.assertFalse(ulp_hunt.is_excluded_chat(C(13)))
+        finally:
+            for k in keys:
+                if saved[k] is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = saved[k]
+
+    def test_scan_skips_bot_chats(self):
+        import asyncio
+        import ulp_hunt
+        good = self._Chat(1, "Alpha"); good.type = "private"
+        bot = self._Chat(2, "MyBot"); bot.type = "bot"
+        docs = {1: [self._Msg(1, self._Doc("g.ulp", 10), 1732300000)],
+                2: [self._Msg(2, self._Doc("b.ulp", 10), 1732300001)]}
+        client = self._FakeClient([self._Dlg(good), self._Dlg(bot)], docs)
+        hits = asyncio.run(ulp_hunt.scan(client, "ulp", limit_chats=10))
+        self.assertEqual([h["chat_id"] for h in hits], [1],
+                         "bot chat skipped, sibling kept")
+        self.assertEqual([c for c, _ in client.search_calls], [1],
+                         "bot chat was never document-searched")
+
+    def test_filter_min_size(self):
+        import ulp_hunt
+        mk = lambda mid, size: {"chat_id": 1, "msg_id": mid, "name": "x.ulp",
+                                "size": size, "date_ts": 1, "chat_title": "A"}
+        hits = [mk(1, 5), mk(2, 200_000), mk(3, 110_000)]
+        out = ulp_hunt.filter_min_size(hits, 0.1)
+        self.assertEqual([h["msg_id"] for h in out], [2, 3],
+                         "0.1 MB floor (104857.6 B): 5 B stub dropped, 110 KB kept")
+        self.assertEqual(ulp_hunt.filter_min_size(hits, 0.0), hits,
+                         "min_mb=0 disables the filter")
+
+    def test_select_new_hits_min_and_dedupe(self):
+        import ulp_hunt
+        MB = 1_048_576
+        mk = lambda cid, mid, name, size: {
+            "chat_id": cid, "msg_id": mid, "name": name, "size": size,
+            "date_ts": mid, "chat_title": "T"}
+        hits = [
+            mk(1, 1, "a.ulp", 5),                                # stub
+            mk(1, 2, "b.ulp", 50 * MB),
+            mk(2, 3, "b.ulp", 50 * MB),                           # repost, same name+size
+            mk(2, 4, "B.ULP", 60 * MB),                          # different size → kept
+        ]
+        out = ulp_hunt.select_new_hits(hits, set(), 0, 4096, min_mb=0.1)
+        self.assertEqual([h["msg_id"] for h in out], [2, 4],
+                         "stub dropped, same-name+size repost deduped, case-insensitive")
+
     def test_scan_all_merges_extras(self):
         import asyncio
         import ulp_hunt
