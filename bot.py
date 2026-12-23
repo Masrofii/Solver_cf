@@ -1279,7 +1279,9 @@ async def _begin_login(message, uid: int, phone: str):
     await reply_html(message,
         f"{e('ok')} <b>📨 Login code sent to {esc(phone)}</b>\n\n"
         f"{e('timer')} <i>The code expires in ~1–2 min — send it here right away.</i>\n"
-        f"{e('lock')} <i>Two-step verification on? After the code, send your Telegram password.</i>")
+        f"{e('lock')} <i>Two-step verification on? After the code, send your Telegram password.</i>\n"
+        f"{e('info')} <i>Enter the code ONLY ONCE — re-running /login or typing it twice "
+        "makes Telegram block the login as \"previously shared\".</i>")
 
 
 async def _finish_login(update: Update, uid: int, tmp):
@@ -1370,10 +1372,9 @@ async def _handle_login_code(update: Update, text: str):
         await _finish_login(update, uid, tmp)
     except Exception as exc:
         err = str(exc)
-        if "PHONE_CODE_EXPIRED" in err or "PHONE_CODE_INVALID" in err:
-            # Code expired / stale (took too long, or a re-sent /login issued a
-            # new code and invalidated this one) — request a fresh code instead
-            # of killing the flow.
+        if "PHONE_CODE_EXPIRED" in err:
+            # Genuine timing issue: the code sat too long. Safe to request a
+            # fresh one and let the user keep going.
             try:
                 sent = await tmp.send_code(phone)
                 state["phone_code_hash"] = sent.phone_code_hash
@@ -1389,6 +1390,26 @@ async def _handle_login_code(update: Update, text: str):
             await reply_html(update.message,
                 f"{e('no')} <b>📨 Code expired</b> — I've just sent you a fresh one.\n"
                 f"{e('ok')} Send me the new code you just received.")
+        elif "PHONE_CODE_INVALID" in err:
+            # NOT a timing issue. Telegram's "previously shared" security block
+            # (or a genuinely wrong/stale code). Resending does NOT clear it —
+            # it just mints more blocked codes. Stop, be honest, and tell the
+            # user to wait for the cooldown, then do ONE clean attempt.
+            await update.message.reply_text(
+                "🛑 This isn't an expired code — Telegram is blocking the sign-in "
+                "for security (\"previously shared\": an incomplete attempt earlier, "
+                "or the code was entered in more than one place).\n\n"
+                "Resending won't fix it. Do this instead:\n"
+                "1️⃣ Stop — don't run /login again right now.\n"
+                "2️⃣ Wait ~2–5 min so Telegram's security cooldown lifts.\n"
+                "3️⃣ Run /login ONCE, and enter the new code EXACTLY ONCE.\n"
+                "⚠️ If you re-ran /login while waiting, the older code is dead — "
+                "only the newest one works.")
+            try:
+                await tmp.disconnect()
+            except Exception:
+                pass
+            _login_pending.pop(uid, None)
         elif "SESSION_PASSWORD_NEEDED" in err or "PASSWORD_NEEDED" in err:
             state["step"] = "wait_password"
             state["pw_tries"] = 0
