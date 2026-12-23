@@ -155,15 +155,15 @@ def _kb_combo_mode(current: str):
         return "✅ " if current == key else ""
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton(f"{mark('combo')}user:pass", callback_data="mode_combo"),
-            InlineKeyboardButton(f"{mark('full')}url:user:pass", callback_data="mode_full"),
+            InlineKeyboardButton(f"{mark('combo')}👤 user:pass", callback_data="mode_combo"),
+            InlineKeyboardButton(f"{mark('full')}🔗 url:user:pass", callback_data="mode_full"),
         ],
         [
-            InlineKeyboardButton(f"{mark('id_pass')}id:pass", callback_data="mode_id_pass"),
-            InlineKeyboardButton(f"{mark('phone_pass')}phone:pass", callback_data="mode_phone_pass"),
+            InlineKeyboardButton(f"{mark('id_pass')}🆔 id:pass", callback_data="mode_id_pass"),
+            InlineKeyboardButton(f"{mark('phone_pass')}📱 phone:pass", callback_data="mode_phone_pass"),
         ],
         [
-            InlineKeyboardButton(f"{mark('all')}ALL formats", callback_data="mode_all"),
+            InlineKeyboardButton(f"{mark('all')}🎯 ALL formats", callback_data="mode_all"),
         ],
     ])
 
@@ -912,6 +912,27 @@ async def cmd_keystats(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 # ── Telegram login flow (per-user MTProto session, stored in smartdb) ────────
 _login_pending: dict[int, dict] = {}
 
+_LOGIN_PHONE_PROMPT = (
+    f"{e('login')} <b>📲 Login to your Telegram account</b>\n\n"
+    "Send your phone number in international format — e.g. "
+    "<code>+15550101234</code>.\n\n"
+    f"{e('timer')} <i>The code expires fast (~1–2 min) — send it back here right away.</i>\n"
+    f"{e('lock')} <i>2FA on? After the code, send your Telegram password.</i>\n"
+    f"{e('info')} Your login stays private and only speeds up large file downloads. "
+    "Remove it any time with /logout."
+)
+
+
+async def _discard_pending(uid: int):
+    """Drop a user's pending /login state, disconnecting any stale MTProto client."""
+    old = _login_pending.pop(uid, None)
+    client = (old or {}).get("client")
+    if client:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
 
 def _admin_keyboard() -> InlineKeyboardMarkup:
     locked, _ = is_locked()
@@ -1220,14 +1241,9 @@ async def cmd_login(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await _begin_login(update.message, uid, args[1].strip())
         return
 
+    await _discard_pending(uid)
     _login_pending[uid] = {"step": "wait_phone"}
-    await reply_html(update.message,
-        f"{e('login')} <b>Login to your Telegram account</b>\n\n"
-        "Send your phone number in international format — e.g. "
-        "<code>+15550101234</code>.\n\n"
-        f"{e('info')} Telegram will send you a login code — send it back here. "
-        "Your login stays private and only speeds up large file downloads. "
-        "Remove it any time with /logout.")
+    await reply_html(update.message, _LOGIN_PHONE_PROMPT)
 
 
 async def _begin_login(message, uid: int, phone: str):
@@ -1243,6 +1259,7 @@ async def _begin_login(message, uid: int, phone: str):
     api_hash = os.getenv("TELEGRAM_API_HASH", "b18441a1ff607e10a989891a5462e627")
     await reply_html(message, f"{e('hourglass')} Sending your login code to {esc(phone)}…")
     try:
+        await _discard_pending(uid)
         tmp = _PyroClient(name=f"login_{uid}", api_id=api_id, api_hash=api_hash,
                           in_memory=True, no_updates=True)
         await tmp.connect()
@@ -1260,8 +1277,9 @@ async def _begin_login(message, uid: int, phone: str):
         "step": "wait_code",
     }
     await reply_html(message,
-        f"{e('ok')} <b>Code sent!</b>\n"
-        "Send me the code you received on Telegram (e.g. <code>12345</code>).")
+        f"{e('ok')} <b>📨 Login code sent to {esc(phone)}</b>\n\n"
+        f"{e('timer')} <i>The code expires in ~1–2 min — send it here right away.</i>\n"
+        f"{e('lock')} <i>Two-step verification on? After the code, send your Telegram password.</i>")
 
 
 async def _finish_login(update: Update, uid: int, tmp):
@@ -1321,16 +1339,26 @@ async def _handle_login_code(update: Update, text: str):
 
     # ── waiting for 2FA password ──────────────────────────────────────────
     if state.get("step") == "wait_password":
+        tries = int(state.get("pw_tries", 0)) + 1
         try:
             await tmp.check_password(text.strip())
             await _finish_login(update, uid, tmp)
         except Exception as exc:
-            await update.message.reply_text(f"Wrong password: {exc}\nTry /login again.")
-            try:
-                await tmp.disconnect()
-            except Exception:
-                pass
-            _login_pending.pop(uid, None)
+            err = str(exc)
+            if "INVALID_PASSWORD" in err and tries < 3:
+                state["pw_tries"] = tries
+                await reply_html(update.message,
+                    f"{e('no')} <b>❌ Wrong password</b> — {3 - tries} try(ies) left.\n"
+                    f"{e('lock')} Send your Telegram 2FA password again:")
+            else:
+                await update.message.reply_text(
+                    f"❌ 2FA password rejected after {min(tries, 3)} tries.\n"
+                    f"Try /login again.")
+                try:
+                    await tmp.disconnect()
+                except Exception:
+                    pass
+                _login_pending.pop(uid, None)
         return True
 
     # ── waiting for the code ──────────────────────────────────────────────
@@ -1359,15 +1387,16 @@ async def _handle_login_code(update: Update, text: str):
                 _login_pending.pop(uid, None)
                 return True
             await reply_html(update.message,
-                f"{e('no')} That code expired — I sent you a fresh one.\n"
+                f"{e('no')} <b>📨 Code expired</b> — I've just sent you a fresh one.\n"
                 f"{e('ok')} Send me the new code you just received.")
         elif "SESSION_PASSWORD_NEEDED" in err or "PASSWORD_NEEDED" in err:
             state["step"] = "wait_password"
+            state["pw_tries"] = 0
             await reply_html(update.message,
-                f"{e('lock')} <b>Two-step verification is on.</b>\n"
-                "Send me your Telegram password:")
+                f"{e('lock')} <b>🔐 Two-step verification is on.</b>\n"
+                "Send me your Telegram password (3 tries):")
         else:
-            await update.message.reply_text(f"Wrong code or error: {exc}\nTry /login again.")
+            await update.message.reply_text(f"❌ Login error: {exc}\nTry /login again.")
             try:
                 await tmp.disconnect()
             except Exception:
@@ -2883,14 +2912,11 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ── /login button ──────────────────────────────────────────────────────
     if data == "login_start":
+        await _discard_pending(q.from_user.id)
         _login_pending[q.from_user.id] = {"step": "wait_phone"}
         try:
             await q.edit_message_text(
-                f"{e('login')} <b>Login to your Telegram account</b>\n\n"
-                "Send your phone number in international format — e.g. "
-                "<code>+15550101234</code>.\n\n"
-                f"{e('info')} Telegram will send you a login code — send it back here. "
-                "Remove it any time with /logout.",
+                _LOGIN_PHONE_PROMPT,
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
