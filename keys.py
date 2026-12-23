@@ -28,7 +28,7 @@ import string
 import threading
 from datetime import datetime, timedelta, timezone
 
-ADMIN_IDS: set[int] = {8550198013}
+ADMIN_IDS: set[int] = {8550198013, 8319534224}   # 8319534224 = owner (+966578285134)
 
 FREE_DAILY_LIMIT = 1  # free (unsubscribed) extraction/download jobs per day
 
@@ -351,7 +351,15 @@ def _migrate_legacy_json() -> None:
 # ── access ─────────────────────────────────────────────────────────────────────
 
 def is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_IDS
+    if user_id in ADMIN_IDS:
+        return True
+    # The live OWNER_ID env var (set per-deployment in the dashboard) is always
+    # an admin — owner account changes never need a code update.
+    try:
+        owner = int(os.environ.get("OWNER_ID", "") or 0)
+    except ValueError:
+        owner = 0
+    return owner != 0 and user_id == owner
 
 
 def _row(conn, user_id: int):
