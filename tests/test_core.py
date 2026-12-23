@@ -351,5 +351,88 @@ class V1MigrationTests(unittest.TestCase):
         self.assertTrue(out["a666"])
 
 
+class UlpStoreTests(unittest.TestCase):
+    """ULP durable storage (owner feature): source ULP files are archived to the
+    /data disk when a session finishes, indexed in smartdb, with per-file and
+    total caps and FIFO eviction. Runs in a fresh interpreter with KEYS_DB_PATH
+    and ULP_STORE_PATH pointed at temp locations."""
+
+    ROOT = os.path.dirname(HERE)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ulp_store_")
+        self.db = os.path.join(self.dir, "keys.db")
+        self.store = os.path.join(self.dir, "store")
+        self.src = os.path.join(self.dir, "ulp.txt")
+        with open(self.src, "w") as f:
+            f.write("u:p\n" * 1000)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run(self, code, **extra_env):
+        env = dict(os.environ)
+        env["KEYS_DB_PATH"] = self.db
+        env["ULP_STORE_PATH"] = self.store
+        env.update(extra_env)
+        r = subprocess.run(
+            [sys.executable, "-c", code], cwd=self.ROOT, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+        if r.returncode != 0:
+            self.fail(f"ulp_store snippet failed:\n{r.stdout}\n{r.stderr}")
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_store_and_index(self):
+        out = self._run(
+            "import json, ulp_store\n"
+            f"rec = ulp_store.store_ulp(42, {self.src!r}, 'a.txt')\n"
+            "print(json.dumps({'rec': rec, 'rows': ulp_store.list_recent(5),"
+            " 'totals': ulp_store.totals()}))\n"
+        )
+        self.assertTrue(out["rec"]["stored"])
+        self.assertTrue(out["rec"]["id"] > 0)
+        self.assertTrue(os.path.isfile(out["rec"]["path"]))
+        self.assertTrue(os.path.isfile(self.src), "archiving must not delete the source")
+        self.assertEqual(out["rows"][0]["user_id"], 42)
+        self.assertEqual(out["rows"][0]["name"], "a.txt")
+        self.assertEqual(out["totals"], [1, os.path.getsize(self.src)])
+
+    def test_missing_and_over_cap(self):
+        out = self._run(
+            "import json, ulp_store\n"
+            f"print(json.dumps(ulp_store.store_ulp("
+            f"1, {os.path.join(self.dir, 'nope.txt')!r}, 'n.txt')))\n"
+        )
+        self.assertEqual(out, {"stored": False, "reason": "missing"})
+
+        big = os.path.join(self.dir, "big.txt")
+        with open(big, "wb") as f:
+            f.write(b"x" * (2 * 1024 * 1024))
+        out = self._run(
+            "import json, ulp_store\n"
+            f"print(json.dumps(ulp_store.store_ulp(1, {big!r}, 'big.txt')))\n",
+            ULP_STORE_MAX_MB="1",
+        )
+        self.assertEqual(out["reason"], "over_cap")
+        self.assertNotIn("id", out, "skipped files must not be indexed")
+
+    def test_fifo_eviction(self):
+        lines = ["import json, ulp_store"]
+        for i in range(3):
+            p = os.path.join(self.dir, f"f{i}.txt")
+            with open(p, "wb") as f:
+                f.write(b"y" * (512 * 1024))
+            lines.append(f"r{i} = ulp_store.store_ulp(7, {p!r}, 'f{i}.txt')")
+        lines.append(
+            "print(json.dumps({'n': ulp_store.totals()[0], "
+            "'rows': ulp_store.list_recent(10)}))"
+        )
+        out = self._run("\n".join(lines), ULP_STORE_TOTAL_MAX_MB="1")
+        self.assertEqual(out["n"], 2, "oldest file must be FIFO-evicted")
+        self.assertEqual([r["name"] for r in out["rows"]], ["f2.txt", "f1.txt"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

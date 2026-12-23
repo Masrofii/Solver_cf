@@ -67,6 +67,7 @@ from combo    import (extract as combo_extract, extract_all as combo_extract_all
                       extract_from_file as combo_extract_file,
                       extract_all_from_file as combo_extract_all_file, get_stats)
 from archiver import extract as arc_extract, read_txt_lines, is_archive
+import ulp_store
 from keys     import (is_admin, is_authorised, generate_keys, redeem_key,
                       stats as key_stats, access_status, grant_plan,
                       free_uses_left, try_consume_free_use,
@@ -407,6 +408,41 @@ def _make_tmp(ctx: ContextTypes.DEFAULT_TYPE) -> str:
         tmp = tempfile.mkdtemp(prefix="combo_")
         ctx.user_data["tmp_dir"] = tmp
     return tmp
+
+
+async def _persist_one_file(ctx: ContextTypes.DEFAULT_TYPE, uid: int,
+                            path: str, name: str) -> int:
+    """Copy one fully-downloaded source ULP into durable storage (threaded,
+    best-effort). Idempotent per path within the session."""
+    seen: set = set(ctx.user_data.get("_ulp_persisted") or ())
+    if path in seen or not os.path.isfile(path):
+        return 0
+    rec = await asyncio.to_thread(ulp_store.store_ulp, uid, path, name)
+    if rec.get("stored"):
+        seen.add(path)
+        ctx.user_data["_ulp_persisted"] = list(seen)
+        logger.info("ULP archived → %s (%s, %d bytes)", rec["path"], name, rec["size"])
+        return 1
+    logger.info("ULP archive skipped (%s): %s", name, rec.get("reason"))
+    return 0
+
+
+async def _persist_session_ulps(ctx: ContextTypes.DEFAULT_TYPE, uid: int) -> int:
+    """Archive this session's source ULP files at session finish.
+    Covers: single-file / archive / large-TG flows (file_path) and
+    /batchfiles queue (tmp_dir/{idx}_{name}). Returns files archived."""
+    n = 0
+    fp = ctx.user_data.get("file_path")
+    if fp:
+        n += await _persist_one_file(ctx, uid, fp,
+                                     ctx.user_data.get("file_name") or os.path.basename(fp))
+    tmp = ctx.user_data.get("tmp_dir")
+    if tmp:
+        for i, q in enumerate(ctx.user_data.get("batchfiles_queue") or [], 1):
+            n += await _persist_one_file(ctx, uid,
+                                         os.path.join(tmp, f"{i}_{q.get('name', 'file')}"),
+                                         q.get("name", "file"))
+    return n
 
 
 async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source_name: str):
@@ -841,7 +877,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     )
     if is_admin(uid):
         text += (
-            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock\n"
+            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump\n"
         )
     if msg:
         try:
@@ -1139,6 +1175,60 @@ async def cmd_unban(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     await reply_html(update.message,
         f"{e('ok') if ok else e('no')} "
         f"{'✅ Unbanned' if ok else 'ℹ️ Not banned:'} <code>{target}</code>.")
+
+
+async def cmd_dumps(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    """/dumps — admin: list recently archived ULP files (newest first)."""
+    if not await _require_admin(update):
+        return
+    import time as _time
+    rows = await asyncio.to_thread(ulp_store.list_recent, 15)
+    count, total_b = await asyncio.to_thread(ulp_store.totals)
+    if not rows:
+        await update.message.reply_text("📦 No ULPs archived yet.")
+        return
+    lines = [f"📦 <b>Archived ULPs</b> — {count} file(s), {total_b/1_048_576:,.0f} MB",
+             "━━━━━━━━━━━━━━━━━━━━"]
+    for r in rows:
+        ts = _time.strftime("%m-%d %H:%M", _time.localtime(r["created_at"]))
+        lines.append(
+            f"#{r['id']} · uid <code>{r['user_id']}</code> · {esc(r['name'])} · "
+            f"{r['size']/1_048_576:,.0f} MB · {ts}")
+    lines.append(
+        f"\nFetch: <code>/getdump &lt;id&gt;</code> "
+        f"(≤20 MB sent here · larger → shell: <code>{esc(ulp_store.store_root())}</code>)")
+    await reply_html(update.message, "\n".join(lines))
+
+
+async def cmd_getdump(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    """/getdump <id> — admin: retrieve one archived ULP file."""
+    if not await _require_admin(update):
+        return
+    args = (update.message.text or "").split()
+    if len(args) < 2 or not args[1].lstrip("#").isdigit():
+        await update.message.reply_text("Usage: /getdump <id>   (see ids via /dumps)")
+        return
+    rid = int(args[1].lstrip("#"))
+    row = await asyncio.to_thread(ulp_store.get_row, rid)
+    if not row:
+        await update.message.reply_text(f"❌ No archived ULP #{rid}. See /dumps.")
+        return
+    if not os.path.isfile(row["path"]):
+        await update.message.reply_text(
+            f"❌ #{rid} is in the index but the file is missing on disk:\n{row['path']}")
+        return
+    if row["size"] > MAX_TG_FILE:
+        await reply_html(update.message,
+            f"📦 <b>#{rid}</b> {esc(row['name'])} — {row['size']/1_048_576:,.0f} MB "
+            f"(over the 20 MB Bot-API send limit).\n"
+            f"Pull it from the server instead:\n"
+            f"<code>{esc(row['path'])}</code>\n"
+            f"(Render → Shell tab, or SSH into the service)")
+        return
+    await update.message.reply_text(
+        f"📦 Sending #{rid} {row['name']} ({row['size']/1_048_576:,.1f} MB)…")
+    with open(row["path"], "rb") as fh:
+        await update.message.reply_document(document=fh, filename=row["name"])
 
 
 async def cmd_lock(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -1552,8 +1642,13 @@ async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🛑 Cancelling download…")
         # _reset() will be called by the handler once CancelledError is caught
     else:
+        uid = update.effective_user.id if update.effective_user else update.effective_chat.id
+        n = await _persist_session_ulps(ctx, uid)
         _reset(ctx)
-        await update.message.reply_text("✅ Cancelled. Send a new file or link.")
+        txt = "✅ Cancelled. Send a new file or link."
+        if n:
+            txt += f"\n📦 {n} ULP file(s) kept in storage."
+        await update.message.reply_text(txt)
 
 
 async def cmd_batchfiles(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1972,6 +2067,10 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # ── previous session still in its keyword loop? archive its ULP first ──
+    if _state(ctx) == S.WAIT_KEYWORD:
+        await _persist_session_ulps(ctx, uid)
+
     _reset(ctx)
     tmp   = _make_tmp(ctx)
     fpath = os.path.join(tmp, name)
@@ -2359,6 +2458,12 @@ async def _do_download(msg, ctx: ContextTypes.DEFAULT_TYPE, url: str):
     fsize   = os.path.getsize(fpath)
     elapsed = _time.monotonic() - _start
     speed   = fsize / max(elapsed, 0.01)
+
+    # Archive the source ULP to durable storage now (temp dir gets wiped later).
+    try:
+        await _persist_one_file(ctx, user_id, fpath, fname)
+    except Exception as exc:
+        logger.warning("ULP store failed (%s): %s", fname, exc)
 
     await status.edit_text(f"⏳ {_bar(100)}  {fsize/1_048_576:.1f}/{fsize/1_048_576:.1f} MB")
     await asyncio.sleep(DONE_BAR_PAUSE)
@@ -3528,9 +3633,14 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         )
         any_sent = True
 
+    uid = msg.from_user.id if msg.from_user else msg.chat.id
+    n = await _persist_session_ulps(ctx, uid)
+    done_note = "Send new files or use /batchfiles again."
+    if n:
+        done_note += f"\n📦 {n} ULP file(s) kept in storage."
     await msg.reply_markdown(
         f"✅ *Done — {total} file(s) merged.*\n"
-        "Send new files or use /batchfiles again."
+        f"{done_note}"
     )
     _reset(ctx)
 
@@ -3612,6 +3722,12 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
 
         fname = os.path.basename(fpath)
         fsize = os.path.getsize(fpath)
+
+        # URL flow os.remove()s the source after extraction — archive it now.
+        try:
+            await _persist_one_file(ctx, _user_id2, fpath, fname)
+        except Exception as exc:
+            logger.warning("ULP store failed (%s): %s", fname, exc)
 
         try:
             await status_msg.edit_text(
@@ -3888,6 +4004,8 @@ def main():
     app.add_handler(CommandHandler("id",          cmd_id))
     app.add_handler(CommandHandler("ban",         cmd_ban))
     app.add_handler(CommandHandler("unban",       cmd_unban))
+    app.add_handler(CommandHandler("dumps",        cmd_dumps))
+    app.add_handler(CommandHandler("getdump",      cmd_getdump))
     app.add_handler(CommandHandler("lock",        cmd_lock))
     app.add_handler(CommandHandler("unlock",      cmd_unlock))
     app.add_handler(CommandHandler("broadcast",   cmd_broadcast))

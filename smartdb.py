@@ -135,6 +135,17 @@ _SCHEMA = (
         updated_at  REAL NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS stored_ulp (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id     INTEGER NOT NULL,
+        name        TEXT NOT NULL,
+        size        INTEGER NOT NULL,
+        path        TEXT NOT NULL,
+        created_at  REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_stored_ulp_user ON stored_ulp(user_id, created_at)",
 )
 
 
@@ -342,6 +353,63 @@ def has_session(user_id: int) -> bool:
 def delete_session(user_id: int) -> None:
     conn = connect()
     conn.execute("DELETE FROM user_sessions WHERE user_id=?", (int(user_id),))
+    conn.commit()
+
+
+# ── stored ULP files (archived to /data when an extraction session finishes) ─
+
+def ulp_store_add(user_id: int, name: str, size: int, path: str,
+                  created_at: float | None = None) -> int:
+    conn = connect()
+    cur = conn.execute(
+        "INSERT INTO stored_ulp(user_id, name, size, path, created_at)"
+        " VALUES(?,?,?,?,?)",
+        (int(user_id), name, int(size), path,
+         created_at if created_at is not None else time.time()),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def ulp_store_list(limit: int = 15, user_id: int | None = None) -> list:
+    conn = connect()
+    if user_id is None:
+        rows = conn.execute(
+            "SELECT * FROM stored_ulp ORDER BY id DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM stored_ulp WHERE user_id=? ORDER BY id DESC LIMIT ?",
+            (int(user_id), int(limit)),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def ulp_store_get(row_id: int) -> dict | None:
+    row = connect().execute(
+        "SELECT * FROM stored_ulp WHERE id=?", (int(row_id),)
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def ulp_store_total() -> tuple[int, int]:
+    """(file_count, total_bytes) across all archived ULPs."""
+    row = connect().execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS b FROM stored_ulp"
+    ).fetchone()
+    return (int(row["n"]), int(row["b"]))
+
+
+def ulp_store_oldest() -> dict | None:
+    row = connect().execute(
+        "SELECT * FROM stored_ulp ORDER BY id ASC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def ulp_store_delete(row_id: int) -> None:
+    conn = connect()
+    conn.execute("DELETE FROM stored_ulp WHERE id=?", (int(row_id),))
     conn.commit()
 
 
