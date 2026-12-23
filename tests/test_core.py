@@ -1,9 +1,13 @@
 """Offline test suite: smartdb, sniper (against a local mock login server), emojis."""
 
 import asyncio
+import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -249,6 +253,102 @@ class EmojiTests(unittest.TestCase):
         self.assertIn("5874960879434338403", emojis.e("snipe"))  # NexaMod search id
         self.assertEqual(emojis.e("does_not_exist"), "")
         self.assertGreaterEqual(len(emojis._EMO), 60)
+
+
+class V1MigrationTests(unittest.TestCase):
+    """Regression (prod crash 2026-12): /data/keys.db was written by the old
+    ulp-dump bot, whose schema is users(uid INTEGER PK, ..., expires_at REAL).
+    Importing the new keys module must migrate it so `SELECT ... WHERE user_id`
+    doesn't raise sqlite3.OperationalError: no such column: user_id."""
+
+    ROOT = os.path.dirname(HERE)
+
+    def setUp(self):
+        import shutil
+        self.dir = tempfile.mkdtemp(prefix="ulp_v1_db_")
+        self.db = os.path.join(self.dir, "keys.db")
+        now = time.time()
+        far, past = now + 365 * 86400, now - 86400
+        conn = sqlite3.connect(self.db)
+        conn.executescript(
+            "CREATE TABLE users ("
+            "  uid INTEGER PRIMARY KEY, plan TEXT NOT NULL DEFAULT 'free',"
+            "  expires_at REAL, banned INTEGER NOT NULL DEFAULT 0,"
+            "  locked INTEGER NOT NULL DEFAULT 0, note TEXT,"
+            "  created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+            "CREATE TABLE licenses ("
+            "  code TEXT PRIMARY KEY, plan TEXT NOT NULL, days INTEGER NOT NULL,"
+            "  issued_by INTEGER, issued_at REAL NOT NULL, used_by INTEGER, used_at REAL);"
+            "CREATE INDEX idx_licenses_unused ON licenses(used_by);"
+            "CREATE TABLE audit ("
+            "  id INTEGER PRIMARY KEY, ts REAL NOT NULL, actor INTEGER,"
+            "  action TEXT NOT NULL, target TEXT, meta TEXT);"
+            "CREATE TABLE migrations (name TEXT PRIMARY KEY, done_at REAL NOT NULL);"
+        )
+        conn.executemany(
+            "INSERT INTO users(uid, plan, expires_at, banned, locked, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            [(111, "vip", far, 0, 0, now, now),        # active paid user
+             (222, "free", None, 1, 0, now, now),       # banned free user
+             (333, "vip_pro", past, 0, 0, now, now),    # expired user
+             (444, "free", None, 0, 0, now, now)],      # plain free user
+        )
+        conn.executemany(
+            "INSERT INTO licenses(code, plan, days, issued_by, issued_at, used_by, used_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            [("LIC-UNUSED", "vip", 30, 8319534224, now, None, None),
+             ("LIC-USED", "vip", 30, 8319534224, now, 555, now)],
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run_keys(self):
+        """Fresh interpreter (like a bot (re)start) with KEYS_DB_PATH on the v1 DB."""
+        code = (
+            "import json, keys\n"
+            "print(json.dumps({\n"
+            "  'a111': keys.is_authorised(111),\n"
+            "  'a222': keys.is_authorised(222),\n"
+            "  'a333': keys.is_authorised(333),\n"
+            "  'a444': keys.is_authorised(444),\n"
+            "  'b222': keys.is_banned(222),\n"
+            "  'k': list(keys.redeem_key(666, 'LIC-UNUSED')),\n"
+            "  'k2': list(keys.redeem_key(777, 'LIC-USED')),\n"
+            "  'a666': keys.is_authorised(666),\n"
+            "}))\n"
+        )
+        env = dict(os.environ)
+        env["KEYS_DB_PATH"] = self.db
+        env.pop("DATABASE_URL", None)
+        r = subprocess.run(
+            [sys.executable, "-c", code], cwd=self.ROOT, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+        if r.returncode != 0:
+            self.fail(f"keys import/calls failed:\n{r.stdout}\n{r.stderr}")
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_v1_db_migrates_on_import(self):
+        out = self._run_keys()
+        self.assertTrue(out["a111"], "active v1 vip user must stay authorised")
+        self.assertFalse(out["a222"], "banned free user must not be authorised")
+        self.assertTrue(out["b222"], "banned v1 user must land in the banned table")
+        self.assertFalse(out["a333"], "expired v1 user must not be authorised")
+        self.assertFalse(out["a444"], "plain free user stays on the free tier")
+        self.assertTrue(out["k"][0], "unused v1 license must be redeemable as a key")
+        self.assertTrue(out["a666"], "key redeemer gets lifetime access")
+        self.assertFalse(out["k2"][0], "used v1 license must stay used")
+
+    def test_migration_is_idempotent(self):
+        self._run_keys()                     # first run migrates + consumes LIC-UNUSED
+        out = self._run_keys()               # second run must be a clean no-op
+        self.assertTrue(out["a111"])
+        self.assertFalse(out["k"][0], "key already consumed by the first run")
+        self.assertTrue(out["a666"])
 
 
 if __name__ == "__main__":

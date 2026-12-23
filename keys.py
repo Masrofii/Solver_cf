@@ -151,6 +151,87 @@ def _column_names(conn, table: str) -> set[str]:
     return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
+def _ts_to_iso(v) -> str | None:
+    """v1 stored timestamps as unix-epoch floats; v0 uses ISO-8601 text."""
+    if not v:
+        return None
+    try:
+        return datetime.fromtimestamp(float(v), timezone.utc).isoformat()
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+
+
+def _migrate_v1(conn) -> None:
+    """
+    One-time migration from the old ulp-dump bot's v1 schema
+    (users(uid INTEGER PK, plan, expires_at REAL, banned, ...),
+    licenses, audit, migrations) to the v0 layout this module uses
+    (users(user_id TEXT PK, ...), keys, banned).
+
+    Original data is kept in users_v1 / licenses. Free-tier users are NOT
+    copied into the authorised users table — they stay on the daily free
+    tier. Banned v1 users land in the banned table, and unused v1 license
+    codes become redeemable v0 keys.
+    """
+    v1_cols = _column_names(conn, "users_v1")
+    if not v1_cols:
+        cols = _column_names(conn, "users")
+        if not cols or "user_id" in cols or "uid" not in cols:
+            return          # fresh v0 DB — nothing to migrate
+        # users table is still v1-shaped: rename it aside and recreate v0
+        conn.execute("ALTER TABLE users RENAME TO users_v1")
+        conn.execute(
+            "CREATE TABLE users ("
+            "  user_id TEXT PRIMARY KEY,"
+            "  plan TEXT,"
+            "  expires_at TEXT,"
+            "  authorised_at TEXT"
+            ")"
+        )
+        v1_cols = cols
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS migrations "
+        "(name TEXT PRIMARY KEY, done_at REAL NOT NULL)"
+    )
+    if conn.execute("SELECT 1 FROM migrations WHERE name='v1_users'").fetchone():
+        return             # already migrated
+    now_iso = _now_iso()
+    banned_cols = _column_names(conn, "banned")
+    for uid, plan, exp_ts, banned, created_ts in conn.execute(
+        "SELECT uid, plan, expires_at, banned, created_at FROM users_v1"
+    ).fetchall():
+        plan = plan or "free"
+        if banned and "user_id" in banned_cols:
+            try:
+                conn.execute(
+                    "INSERT INTO banned(user_id, reason, banned_at, banned_by) "
+                    "VALUES(?,?,?,NULL) ON CONFLICT(user_id) DO NOTHING",
+                    (str(uid), "migrated from v1", now_iso),
+                )
+            except sqlite3.Error:
+                print(f"[keys] warn: could not migrate ban flag for uid={uid}", flush=True)
+        if not exp_ts and plan == "free":
+            continue       # free user: not an authorised row in v0
+        conn.execute(
+            "INSERT INTO users(user_id, plan, expires_at, authorised_at) "
+            "VALUES(?,?,?,?) ON CONFLICT(user_id) DO NOTHING",
+            (str(uid), plan, _ts_to_iso(exp_ts), _ts_to_iso(created_ts)),
+        )
+    if _column_names(conn, "licenses"):
+        for code, used_by, issued_ts in conn.execute(
+            "SELECT code, used_by, issued_at FROM licenses"
+        ).fetchall():
+            conn.execute(
+                "INSERT INTO keys(key, used, used_by, created_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(key) DO NOTHING",
+                (code, 0 if used_by is None else 1, used_by, _ts_to_iso(issued_ts)),
+            )
+    conn.execute(
+        "INSERT INTO migrations(name, done_at) VALUES('v1_users', ?)",
+        (_now().timestamp(),),
+    )
+
+
 def _init() -> None:
     if _USE_PG:
         with _lock, _connect() as conn:
@@ -234,6 +315,7 @@ def _init() -> None:
             "  value TEXT"
             ")"
         )
+        _migrate_v1(conn)
     _migrate_legacy_json()
 
 
