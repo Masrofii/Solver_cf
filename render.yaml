@@ -48,3 +48,14 @@ services:
         value: "2"
       - key: PORT
         value: "8080"
+      # Optional: run large-file downloads on an owner login (full DC speed).
+      # Value = a pyrogram session string (setup_session.py / /connect export).
+      - key: TELEGRAM_USER_SESSION
+        sync: false
+      # ULP storage: durable archive of users' source ULP files (owner: /dumps /getdump)
+      - key: ULP_STORE_PATH
+        value: /data/ulp_store
+      - key: ULP_STORE_MAX_MB
+        value: "4096"
+      - key: ULP_STORE_TOTAL_MAX_MB
+        value: "102400"
