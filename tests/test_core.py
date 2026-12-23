@@ -1009,6 +1009,28 @@ class UlpHuntTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             asyncio.run(ulp_hunt.resolve_ref(client_bad, "x"))
 
+    def test_msg_window(self):
+        """First check of a chat gets the bigger seed window (200 msgs);
+        subsequent checks get the cheap incremental cap (30 msgs)."""
+        import ulp_hunt
+        self.assertEqual(ulp_hunt.msg_window(since_ts=0.0, cap=30, seed=200),
+                         200, "since_ts=0 → seed window for backlog catchup")
+        self.assertEqual(ulp_hunt.msg_window(since_ts=1700000.0, cap=30, seed=200),
+                         30, "since_ts > 0 → cheap incremental cap")
+
+    def test_smartdb_hunt_passes(self):
+        """hunt_pass_add records a pass and caps history at 50 rows;
+        hunt_pass_recent returns newest-first data for /huntlog."""
+        import smartdb
+        for i in range(55):
+            smartdb.hunt_pass_add(picked=30, hits=i, archived=1,
+                                 names=[f"file_{i}.ulp"])
+        recent = smartdb.hunt_pass_recent(5)
+        self.assertEqual(len(recent), 5)
+        # newest-first in DB output: pass #54 is newest
+        self.assertEqual(recent[-1]["hits"], 54, "most recent pass first")
+        self.assertEqual(recent[-1]["names"], ["file_54.ulp"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

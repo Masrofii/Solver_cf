@@ -31,6 +31,7 @@ schema existing.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import threading
@@ -162,6 +163,18 @@ _SCHEMA = (
     CREATE TABLE IF NOT EXISTS hunt_chat_ts (
         chat_id   INTEGER PRIMARY KEY,
         last_ts   REAL NOT NULL
+    )
+    """,
+    # One row per auto-hunt pass (for /huntlog visibility) — capped at
+    # the newest 50, oldest pruned on insert.
+    """
+    CREATE TABLE IF NOT EXISTS hunt_passes (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts       REAL NOT NULL,
+        picked   INTEGER NOT NULL,
+        hits     INTEGER NOT NULL,
+        archived INTEGER NOT NULL,
+        detail   TEXT NOT NULL
     )
     """,
 )
@@ -487,6 +500,40 @@ def hunt_chat_ts_set_many(mapping: dict) -> None:
         [(int(c), float(t)) for c, t in mapping.items()],
     )
     conn.commit()
+
+
+def hunt_pass_add(picked: int, hits: int, archived: int,
+                 names: list) -> None:
+    """Record one auto-hunt pass (detail = JSON list of archived names,
+    capped at the newest 50 rows)."""
+    conn = connect()
+    conn.execute(
+        "INSERT INTO hunt_passes(ts, picked, hits, archived, detail)"
+        " VALUES(?,?,?,?,?)",
+        (time.time(), int(picked), int(hits), int(archived),
+         json.dumps(names[:10])),
+    )
+    conn.execute(
+        "DELETE FROM hunt_passes WHERE id NOT IN"
+        " (SELECT id FROM hunt_passes ORDER BY id DESC LIMIT 50)")
+    conn.commit()
+
+
+def hunt_pass_recent(n: int = 5) -> list:
+    """The newest n auto-hunt passes, oldest-first."""
+    rows = connect().execute(
+        "SELECT ts, picked, hits, archived, detail FROM hunt_passes"
+        " ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+    out = []
+    for r in reversed(rows):
+        try:
+            names = json.loads(r["detail"])
+        except Exception:
+            names = []
+        out.append({"ts": float(r["ts"]), "picked": int(r["picked"]),
+                    "hits": int(r["hits"]), "archived": int(r["archived"]),
+                    "names": names})
+    return out
 
 
 # ── snipe jobs ───────────────────────────────────────────────────────────────

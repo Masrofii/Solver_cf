@@ -444,6 +444,14 @@ def select_unchecked(dialogs, checked_ts: dict, limit: int) -> list:
     return sorted(dialogs, key=key)[:max(0, limit)]
 
 
+def msg_window(since_ts: float, cap: int, seed: int) -> int:
+    """Message-window picker for the auto-hunt: a NEVER-checked chat gets
+    the bigger seed window (HUNT_AUTO_SEED_MSGS, default 200) so backlog
+    files are caught once; already-checked chats get the cheap
+    incremental cap (HUNT_AUTO_MSGS, default 30)."""
+    return cap if since_ts else max(cap, seed)
+
+
 def _msg_date_ts(m):
     d = m.date
     return d.timestamp() if hasattr(d, "timestamp") else d

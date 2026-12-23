@@ -1380,6 +1380,31 @@ async def cmd_huntc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await status.edit_text("\n".join(lines))
 
 
+async def cmd_huntlog(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/huntlog [n] — admin: show last n auto-hunt passes (default 5).
+    Shows what was picked, scanned, hit, and archived each pass."""
+    if not await _require_admin(update):
+        return
+    args = (update.message.text or "").split()
+    n = int(args[1]) if len(args) >= 2 else 5
+    n = min(max(n, 1), 20)
+    passes = await asyncio.to_thread(smartdb.hunt_pass_recent, n)
+    if not passes:
+        await update.message.reply_text("🔍 No auto-hunt passes recorded yet.")
+        return
+    lines = ["📜 Auto-hunt log (newest last):", ""]
+    for p in passes:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p["ts"]))
+        lines.append(
+            f"• {ts} | picked {p['picked']} chats | "
+            f"hits {p['hits']} | archived {p['archived']}"
+        )
+        if p["names"]:
+            for name in p["names"]:
+                lines.append(f"    ↳ {name}")
+    await update.message.reply_text("\n".join(lines))
+
+
 # ── hourly auto-hunt (owner feature): archive NEW ULP files on their own ──
 
 def _auto_hunt_owner_uid() -> int:
@@ -1411,6 +1436,7 @@ async def auto_hunt_run(bot) -> None:
     pool = int(os.environ.get("HUNT_AUTO_POOL", "200"))
     limit_chats = int(os.environ.get("HUNT_AUTO_CHATS", "30"))
     limit_msgs = int(os.environ.get("HUNT_AUTO_MSGS", "30"))
+    seed_msgs = int(os.environ.get("HUNT_AUTO_SEED_MSGS", "200"))
     max_files = int(os.environ.get("HUNT_AUTO_MAX_FILES", "0"))  # 0 = unlimited
     max_mb = int(os.environ.get("HUNT_AUTO_MAX_MB", "4096"))
 
@@ -1435,9 +1461,10 @@ async def auto_hunt_run(bot) -> None:
         title = (getattr(dlg.chat, "title", None)
                  or getattr(dlg.chat, "username", None) or str(cid))
         since = checked.get(cid, 0.0)
+        window = ulp_hunt.msg_window(since, limit_msgs, seed_msgs)
         try:
             hits += await ulp_hunt.scan_since(client, cid, title, since,
-                                              limit_msgs, pattern)
+                                              window, pattern)
         except Exception as exc:
             logger.warning("auto-hunt: chat %s (%s) skipped: %s",
                            cid, title, exc)
@@ -1455,9 +1482,10 @@ async def auto_hunt_run(bot) -> None:
         title = (getattr(chat, "title", None)
                  or getattr(chat, "username", None) or str(cid))
         since = checked.get(cid, 0.0)
+        window = ulp_hunt.msg_window(since, limit_msgs, seed_msgs)
         try:
             hits += await ulp_hunt.scan_since(client, cid, title, since,
-                                              limit_msgs, pattern)
+                                              window, pattern)
         except Exception as exc:
             logger.warning("auto-hunt: pinned %s skipped: %s", ref, exc)
             continue
@@ -1504,16 +1532,39 @@ async def auto_hunt_run(bot) -> None:
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+    # Record this pass for /huntlog
+    archived_names = [h["name"] for h, _ in archived]
+    await asyncio.to_thread(
+        smartdb.hunt_pass_add, len(picks), len(hits), len(archived),
+        archived_names
+    )
+
     if archived:
         lines = ["📦 Auto-hunt · "
                  f"{len(archived)} new ULP{'s' if len(archived) != 1 else ''} "
                  "archived:", ""]
+        sent_count = 0
+        send_mb = int(os.environ.get("HUNT_AUTO_SEND_MB", "20"))
         for h, rec in archived:
+            size_mb = rec["size"] / 1_048_576
             lines.append(
-                f"• {h['name']} ({rec['size'] / 1_048_576:,.0f} MB) → "
+                f"• {h['name']} ({size_mb:,.0f} MB) → "
                 f"#{rec['id']}"
             )
-        lines.append("\nAll: /dumps · pull one: /getdump <id>")
+            # Auto-send files <= HUNT_AUTO_SEND_MB to owner chat
+            if size_mb <= send_mb and sent_count < 10:  # cap at 10 files/pass
+                try:
+                    await bot.send_document(
+                        uid, rec["path"],
+                        caption=f"Auto-hunt: {h['name']} ({size_mb:,.1f} MB)"
+                    )
+                    sent_count += 1
+                except Exception as exc:
+                    logger.warning("auto-hunt: send %s failed: %s",
+                                   h["name"], exc)
+        lines.append(f"\nAll: /dumps · pull one: /getdump <id>")
+        if sent_count:
+            lines.append(f"📎 {sent_count} file{'s' if sent_count != 1 else ''} sent above (≤{send_mb} MB)")
         try:
             await bot.send_message(uid, "\n".join(lines))
         except Exception as exc:
@@ -4319,6 +4370,7 @@ def main():
     app.add_handler(CommandHandler("getdump",      cmd_getdump))
     app.add_handler(CommandHandler("hunt",         cmd_hunt))
     app.add_handler(CommandHandler("huntc",        cmd_huntc))
+    app.add_handler(CommandHandler("huntlog",      cmd_huntlog))
     app.add_handler(CommandHandler("lock",        cmd_lock))
     app.add_handler(CommandHandler("unlock",      cmd_unlock))
     app.add_handler(CommandHandler("broadcast",   cmd_broadcast))
