@@ -753,7 +753,8 @@ def _start_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("💎 Plans & Pricing 💳", callback_data="goto_plans")],
         [InlineKeyboardButton("📊 My Status 📋", callback_data="status"),
          InlineKeyboardButton("📖 Help ❓", callback_data="goto_help")],
-        [InlineKeyboardButton("🔐 Login my Telegram", callback_data="login_start")],
+        [InlineKeyboardButton("🔐 Login my Telegram", callback_data="login_start"),
+         InlineKeyboardButton("🔗 Connect (no code) 🔗", callback_data="connect_start")],
     ])
 
 
@@ -829,6 +830,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "  /batchfiles — send many TG files then /done\n"
         "  /snipe <domain> — 🎯 Smart Sniper: verify combos against the site\n"
         "  /login — 🔐 link your Telegram account (fast large downloads)\n"
+        "  /connect — 🔗 link via an existing session string (no code / 2FA)\n"
         "  /logout — unlink your Telegram session\n"
         "  /done — finish batch collection\n"
         "  /cancel — stop current job\n"
@@ -911,6 +913,16 @@ async def cmd_keystats(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Telegram login flow (per-user MTProto session, stored in smartdb) ────────
 _login_pending: dict[int, dict] = {}
+_connect_pending: set[int] = set()
+
+_CONNECT_SESSION_PROMPT = (
+    f"{e('link')} <b>🔗 Connect your Telegram account (session mode)</b>\n\n"
+    "Paste your <b>session string</b> below — export it from Telegram Premium "
+    "(or a chatbot manager / pyrogram export). No login code, no 2FA: "
+    "the session is validated and used directly for full-speed downloads.\n\n"
+    f"{e('info')} <i>The session stays linked to your account. "
+    "Remove it any time with /logout.</i>"
+)
 
 _LOGIN_PHONE_PROMPT = (
     f"{e('login')} <b>📲 Login to your Telegram account</b>\n\n"
@@ -919,7 +931,9 @@ _LOGIN_PHONE_PROMPT = (
     f"{e('timer')} <i>The code expires fast (~1–2 min) — send it back here right away.</i>\n"
     f"{e('lock')} <i>2FA on? After the code, send your Telegram password.</i>\n"
     f"{e('info')} Your login stays private and only speeds up large file downloads. "
-    "Remove it any time with /logout."
+    "Remove it any time with /logout.\n\n"
+    f"💡 <i>Already have a session string (Telegram Premium / chatbot manager)? "
+    "Use /connect instead — no codes, no 2FA.</i>"
 )
 
 
@@ -1236,6 +1250,7 @@ async def cmd_login(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await reply_html(update.message, gate)
         return
 
+    _connect_pending.discard(uid)
     args = (update.message.text or "").split(maxsplit=1)
     if len(args) == 2 and args[1].strip():
         await _begin_login(update.message, uid, args[1].strip())
@@ -1312,6 +1327,7 @@ async def _finish_login(update: Update, uid: int, tmp):
 
 async def cmd_logout(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
+    _connect_pending.discard(uid)
     try:
         had = smartdb.has_session(uid)
         smartdb.delete_session(uid)
@@ -1321,6 +1337,74 @@ async def cmd_logout(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await reply_html(update.message, f"{e('ok')} Your Telegram session has been removed.")
     else:
         await reply_html(update.message, f"{e('info')} No Telegram session is linked to your account.")
+
+
+async def cmd_connect(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    """/connect [session_string] — link a Telegram account from an existing session.
+
+    Instead of the live code+2FA /login flow (which Telegram's anti-code-sharing
+    security can block as "previously shared"), the user pastes an
+    already-authenticated session string — exported from Telegram Premium, a
+    chatbot manager, or pyrogram's export_session_string. The bot validates it
+    by actually connecting with it, then stores it so every download reuses it.
+    """
+    uid = update.effective_user.id
+    gate = _access_gate(uid)
+    if gate:
+        await reply_html(update.message, gate)
+        return
+
+    args = (update.message.text or "").split(maxsplit=1)
+    if len(args) == 2 and args[1].strip():
+        await _import_session(update, uid, args[1])
+        return
+
+    _connect_pending.add(uid)
+    await reply_html(update.message, _CONNECT_SESSION_PROMPT)
+
+
+async def _import_session(update: Update, uid: int, raw: str):
+    """Validate a pasted session string and store it as the user's managed session."""
+    _connect_pending.discard(uid)
+    session = "".join(raw.split())          # strip pasted newlines / spaces
+    if not session:
+        await reply_html(update.message,
+            f"{e('no')} Empty — send the session string (one long token).")
+        return
+
+    await reply_html(update.message,
+        f"{e('hourglass')} <b>Validating session…</b>\n"
+        f"{e('info')} Connecting to Telegram with this session to confirm it's live.")
+    try:
+        from tg_downloader import _get_user_client
+        cl = await _get_user_client(session)
+        if cl is None:
+            raise RuntimeError("session rejected by Telegram (invalid or logged out)")
+        me = await cl.get_me()
+        phone = getattr(me, "phone", None) or ""
+        name  = getattr(me, "full_name", None) or getattr(me, "first_name", None) or ""
+    except Exception as exc:
+        await reply_html(update.message,
+            f"{e('no')} <b>Session could not be validated:</b> {esc(str(exc))}\n"
+            f"{e('info')} Make sure you pasted the <i>full</i> session string and that "
+            "the account it belongs to hasn't been logged out.")
+        return
+
+    try:
+        smartdb.save_session(uid, session, phone=phone)
+    except Exception as exc:
+        logger.warning("Could not store imported session for %s: %s", uid, exc)
+        await reply_html(update.message,
+            f"{e('no')} Session is valid but could not be saved: {esc(str(exc))}")
+        return
+
+    who = f" <b>{esc(name)}</b>" if name else ""
+    ph  = f" 📱 {esc(phone)}" if phone else ""
+    await reply_html(update.message,
+        f"{e('ok')} <b>🔗 Account connected{who}{ph}.</b>\n\n"
+        f"{e('rocket')} Full-speed downloads are now linked to this account — "
+        "no more login codes, no 2FA.\n"
+        f"{e('lock')} Remove it any time with /logout.")
 
 
 async def _handle_login_code(update: Update, text: str):
@@ -2107,6 +2191,14 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if uid in _login_pending:
         await _handle_login_code(update, text)
         return
+
+    # Session-connect flow: user pasted a session string after /connect
+    if uid in _connect_pending:
+        if text.startswith("/"):
+            _connect_pending.discard(uid)   # they typed a command instead — drop the prompt
+        else:
+            await _import_session(update, uid, text)
+            return
 
     # ── admin panel guided input ──────────────────────────────────────────
     if is_admin(uid) and await _handle_admin_text(update, ctx, text, state):
@@ -2938,6 +3030,19 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         try:
             await q.edit_message_text(
                 _LOGIN_PHONE_PROMPT,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        return
+
+    # ── /connect (session) button ──────────────────────────────────────────
+    if data == "connect_start":
+        uid_c = q.from_user.id
+        _connect_pending.add(uid_c)
+        try:
+            await q.edit_message_text(
+                _CONNECT_SESSION_PROMPT,
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -3776,6 +3881,7 @@ def main():
     app.add_handler(CommandHandler("coupons",     cmd_coupons))
     app.add_handler(CommandHandler("cancel",      cmd_cancel))
     app.add_handler(CommandHandler("login",       cmd_login))
+    app.add_handler(CommandHandler("connect",     cmd_connect))
     app.add_handler(CommandHandler("logout",      cmd_logout))
     app.add_handler(CommandHandler("snipe",       cmd_snipe))
     app.add_handler(CommandHandler("sniper",      cmd_snipe))
