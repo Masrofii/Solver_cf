@@ -66,6 +66,7 @@ from combo    import (extract as combo_extract, extract_all as combo_extract_all
                       extract_combos_formatted, extract_coupons,
                       extract_from_file as combo_extract_file,
                       extract_all_from_file as combo_extract_all_file, get_stats)
+import archiver
 from archiver import extract as arc_extract, read_txt_lines, is_archive
 import ulp_store
 import ulp_hunt
@@ -878,7 +879,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     )
     if is_admin(uid):
         text += (
-            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump /hunt /huntc\n"
+            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump /hunt /huntc /huntlog /extract\n"
         )
     if msg:
         try:
@@ -1232,6 +1233,113 @@ async def cmd_getdump(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_document(document=fh, filename=row["name"])
 
 
+async def cmd_extract(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/extract <keyword> [limit] — admin: search archived ULPs by name,
+    extract combos matching the keyword from ALL matching dumps, and send
+    results. Archives (.zip/.rar/.7z) are auto-unpacked; .txt files are read
+    directly. Uses the same extraction engine as on_document."""
+    if not await _require_admin(update):
+        return
+    args = (update.message.text or "").split()
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: /extract <keyword> [limit]\n"
+            "e.g. /extract netflix\n"
+            "     /extract gmail.com 20")
+        return
+    keyword = args[1]
+    limit = int(args[2]) if len(args) >= 3 and args[2].isdigit() else 50
+
+    # Search stored ULPs
+    rows = await asyncio.to_thread(smartdb.ulp_store_search, keyword, limit)
+    if not rows:
+        await update.message.reply_text(f"🔍 No archived ULPs matching '{keyword}'.")
+        return
+
+    status = await update.message.reply_text(
+        f"🔎 Found {len(rows)} archived dump(s) for '{keyword}' — extracting…")
+
+    all_lines = []
+    processed = 0
+    skipped = 0
+
+    for r in rows:
+        fpath = r["path"]
+        fname = r["name"]
+        if not os.path.isfile(fpath):
+            skipped += 1
+            continue
+
+        # Read lines from the stored file (handles archives too)
+        try:
+            if archiver.is_archive(fname):
+                import tempfile
+                tmpdir = tempfile.mkdtemp(prefix="extract_")
+                txts = await asyncio.to_thread(archiver.extract, fpath, tmpdir)
+                if not txts:
+                    skipped += 1
+                    continue
+                lines = await asyncio.to_thread(archiver.read_txt_lines, txts)
+            else:
+                # Plain .txt — stream read
+                lines = []
+                total = 0
+                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        lines.append(line.rstrip("\n"))
+                        total += len(line)
+                        if total > archiver.MAX_EXTRACT:
+                            break
+            if not lines:
+                skipped += 1
+                continue
+            all_lines.extend(lines)
+            processed += 1
+        except Exception as exc:
+            logger.warning("extract: %s failed: %s", fname, exc)
+            skipped += 1
+            continue
+
+    if not all_lines:
+        await status.edit_text(f"⚠️ No extractable lines from {processed} dump(s) for '{keyword}'.")
+        return
+
+    # Extract combos matching keyword (using the same engine)
+    results, label = await asyncio.to_thread(combo_extract, all_lines, keyword, True)
+
+    # Format output: send first 50 combos inline, rest as .txt file
+    out_lines = []
+    for i, combo in enumerate(results[:50], 1):
+        out_lines.append(f"{i}. <code>{esc(combo)}</code>")
+    if len(results) > 50:
+        out_lines.append(f"… and {len(results) - 50} more (full file attached)")
+
+    await status.edit_text(
+        f"✅ Extracted <b>{len(results)}</b> combos for '{keyword}' "
+        f"from {processed} dump(s) ({skipped} skipped) — {label}\n"
+        + "\n".join(out_lines),
+        parse_mode=ParseMode.HTML
+    )
+
+    # Send full file if more than 50
+    if len(results) > 50:
+        import tempfile
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".txt", delete=False, encoding="utf-8"
+        )
+        tmp.write("\n".join(results))
+        tmp.flush()
+        with open(tmp.name, "rb") as fh:
+            await update.message.reply_document(
+                document=fh,
+                filename=f"extract_{keyword}_{len(results)}.txt"
+            )
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
 async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/hunt [pattern] — admin: scan the owner's own account (the
     TELEGRAM_USER_SESSION login) for ULP-named document files across his
@@ -1328,6 +1436,10 @@ async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"Try another pattern: /hunt <pattern>")
         return
     lines = [f"🔎 {len(hits)} found for '{pattern}' · fetch: /hunt <n>", ""]
+    # size summary
+    total_mb = sum(h.get("size", 0) for h in hits) / 1_048_576
+    if total_mb >= 1:
+        lines.append(f"📦 total size: {total_mb:,.1f} MB ({len(hits)} files)")
     lines += ulp_hunt.format_hits(hits)
     if len(hits) > 15:
         lines.append(f"… and {len(hits) - 15} more "
@@ -1456,22 +1568,44 @@ async def auto_hunt_run(bot) -> None:
     hits: list = []
     marks: dict = {}
     now = time.time()
+    fail_counts: dict = {}
     for dlg in picks:
         cid = dlg.chat.id
         title = (getattr(dlg.chat, "title", None)
                  or getattr(dlg.chat, "username", None) or str(cid))
         since = checked.get(cid, 0.0)
-        window = ulp_hunt.msg_window(since, limit_msgs, seed_msgs)
+        # per-chat window: kv bump after each pass, seed caps the doubling
+        win_kv = await asyncio.to_thread(smartdb.kv_get, f"hunt_win:{cid}")
+        stored_win = int(win_kv) if win_kv else 0
+        window = ulp_hunt.next_window(stored_win, 0, since, limit_msgs, seed_msgs)
         try:
+            count_box = [0]
             hits += await ulp_hunt.scan_since(client, cid, title, since,
-                                              window, pattern)
+                                              window, pattern, count_box=count_box)
+            # bump window for next pass if the window was full of new msgs
+            next_w = ulp_hunt.next_window(window, count_box[0], since,
+                                          limit_msgs, seed_msgs)
+            await asyncio.to_thread(smartdb.kv_set, f"hunt_win:{cid}",
+                                    str(next_w))
+            # reset failure counter on success
+            fail_counts.pop(cid, None)
         except Exception as exc:
             logger.warning("auto-hunt: chat %s (%s) skipped: %s",
                            cid, title, exc)
+            # increment failure counter, hard cap after 3 consecutive fails
+            fc = fail_counts.get(cid, 0) + 1
+            fail_counts[cid] = fc
+            if fc >= 3:
+                logger.error("auto-hunt: chat %s failed 3 passes, marking "
+                              "as excluded until manual reset", cid)
+                # store a negative watermark to skip this chat going forward
+                await asyncio.to_thread(smartdb.kv_set, f"hunt_win:{cid}",
+                                        str(-fc))
+                fail_counts.pop(cid, None)
             continue
         marks[cid] = now
 
-    # ── 3. pinned ULP channels: always checked, same watermark rule ──
+    # ── 3. pinned ULP channels: always checked, seed window every pass ──
     for ref in ulp_hunt.extra_chats():
         try:
             chat = await ulp_hunt.resolve_ref(client, ref)
@@ -1482,14 +1616,29 @@ async def auto_hunt_run(bot) -> None:
         title = (getattr(chat, "title", None)
                  or getattr(chat, "username", None) or str(cid))
         since = checked.get(cid, 0.0)
-        window = ulp_hunt.msg_window(since, limit_msgs, seed_msgs)
+        window = seed_msgs   # pinned always gets the big backlog window
         try:
             hits += await ulp_hunt.scan_since(client, cid, title, since,
                                               window, pattern)
         except Exception as exc:
             logger.warning("auto-hunt: pinned %s skipped: %s", ref, exc)
+            # increment failure counter, hard cap after 3 consecutive fails
+            fc = fail_counts.get(cid, 0) + 1 if 'fail_counts' in dir() else 1
+            if 'fail_counts' in dir():
+                fail_counts[cid] = fc
+                if fc >= 3:
+                    logger.error("auto-hunt: pinned %s failed 3 passes, "
+                                  "marking as excluded", ref)
+                    # store negative watermark to skip this chat
+                    await asyncio.to_thread(smartdb.kv_set, f"hunt_win:{cid}",
+                                            str(-fc))
             continue
         marks[cid] = now
+        # also bump its kv window the same way
+        win_kv = await asyncio.to_thread(smartdb.kv_get, f"hunt_win:{cid}")
+        stored_win = int(win_kv) if win_kv else 0
+        next_w = ulp_hunt.next_window(stored_win, 0, since, limit_msgs, seed_msgs)
+        await asyncio.to_thread(smartdb.kv_set, f"hunt_win:{cid}", str(next_w))
 
     if marks:
         await asyncio.to_thread(smartdb.hunt_chat_ts_set_many, marks)
@@ -3728,6 +3877,14 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
         ctx.user_data["file_path"] = fpath
         ctx.user_data["large_file"] = True
         for kw in keywords:
+            if not os.path.isfile(fpath):
+                # A concurrent /cancel reset wiped tmp_dir mid-loop.
+                await msg.reply_markdown(
+                    f"⚠️ {tg_name} disappeared mid-extract.\n"
+                    "Re-send the file and try again."
+                )
+                _reset(ctx)
+                return
             await ctx.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
             results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
             await _send_results(msg, ctx, results, label, tg_name)
@@ -3777,8 +3934,34 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
     # ── Large file follow-up: stream from disk (no lines in RAM) ─────────
     if ctx.user_data.get("large_file") and ctx.user_data.get("file_path"):
         fpath = ctx.user_data["file_path"]
-        fname = ctx.user_data.get("file_name", "file.txt")
+        fname = ctx.user_data.get("file_name") or os.path.basename(fpath)
+        if not os.path.isfile(fpath):
+            # Bot restarted — live /tmp state was wiped, but user_data
+            # (PicklePersistence) survived, so this path is dangling.
+            # Drop the stale refs and tell the user cleanly instead of
+            # crashing with FileNotFoundError → <pre> traceback.
+            ctx.user_data.pop("large_file", None)
+            ctx.user_data.pop("file_path", None)
+            try:
+                shutil.rmtree(ctx.user_data.get("tmp_dir"), ignore_errors=True)
+            except Exception:
+                pass
+            ctx.user_data.pop("tmp_dir", None)
+            ctx.user_data.pop("file_name", None)
+            _set_state(ctx, S.IDLE)
+            await msg.reply_text(
+                f"⚠️ {fname} is no longer on disk (bot restarted).\n"
+                "Send the file (or its link) again, then type your keyword."
+            )
+            return
         for kw in keywords:
+            if not os.path.isfile(fpath):
+                await msg.reply_markdown(
+                    f"⚠️ {fname} disappeared mid-extract (bot restarted).\n"
+                    "Re-send the file and try again."
+                )
+                _reset(ctx)
+                return
             await ctx.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
             results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
             await _send_results(msg, ctx, results, label, fname)
@@ -4371,6 +4554,7 @@ def main():
     app.add_handler(CommandHandler("hunt",         cmd_hunt))
     app.add_handler(CommandHandler("huntc",        cmd_huntc))
     app.add_handler(CommandHandler("huntlog",      cmd_huntlog))
+    app.add_handler(CommandHandler("extract",      cmd_extract))
     app.add_handler(CommandHandler("lock",        cmd_lock))
     app.add_handler(CommandHandler("unlock",      cmd_unlock))
     app.add_handler(CommandHandler("broadcast",   cmd_broadcast))

@@ -65,8 +65,14 @@ def extra_chats() -> list[str]:
 
 
 def match_name(name: str, pattern: str = "ulp") -> bool:
-    """Case-insensitive substring match on a document file name."""
-    return pattern.lower() in (name or "").lower()
+    """Case-insensitive substring match on a document file name.
+    `pattern` may be a comma-separated list ('ulp,stealer,logs');
+    a hit matches ANY of the listed patterns."""
+    low = (name or "").lower()
+    parts = [p.strip().lower() for p in (pattern or "").split(",") if p.strip()]
+    if not parts:
+        return False
+    return any(p in low for p in parts)
 
 
 def is_excluded_chat(chat) -> bool:
@@ -452,13 +458,26 @@ def msg_window(since_ts: float, cap: int, seed: int) -> int:
     return cap if since_ts else max(cap, seed)
 
 
+def next_window(win: int, msgs_fetched: int, since_ts: float,
+                cap: int, seed: int) -> int:
+    """Adaptive per-chat window for the auto-hunt: if an incremental pass's
+    window returned at least `win` messages (busy chat), double the window
+    for the next pass so no ULP falls out of the window; otherwise reset to
+    the cheap cap. The seed is the hard ceiling; first-ever checks (since=0)
+    already receive the seed."""
+    if since_ts and msgs_fetched >= win:
+        return min(win * 2, seed)
+    return cap if since_ts else max(cap, seed)
+
+
 def _msg_date_ts(m):
     d = m.date
     return d.timestamp() if hasattr(d, "timestamp") else d
 
 
 async def scan_since(client, cid, title: str, since_ts: float,
-                     limit_msgs: int, pattern: str = "ulp") -> list[dict]:
+                     limit_msgs: int, pattern: str = "ulp",
+                     count_box: Optional[list[int]] = None) -> list[dict]:
     """Last-N-messages check for ONE known chat id, but only messages
     POSTED AFTER `since_ts` (0 = all N). The incremental pass: a quiet
     chat costs the same as before, a busy one never re-reads old
@@ -486,6 +505,8 @@ async def scan_since(client, cid, title: str, since_ts: float,
             "size": int(getattr(doc, "file_size", 0) or 0),
             "date_ts": ts,
         })
+    if count_box is not None:
+        count_box[0] = len(ms)
     return out
 
 

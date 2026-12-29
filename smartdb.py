@@ -464,6 +464,16 @@ def ulp_store_known_origins() -> set[str]:
     return {r["origin"] for r in rows}
 
 
+def ulp_store_search(keyword: str, limit: int = 50) -> list:
+    """Search stored ULPs by name (case-insensitive substring match)."""
+    kw = f"%{keyword.lower()}%"
+    rows = connect().execute(
+        "SELECT * FROM stored_ulp WHERE LOWER(name) LIKE ? ORDER BY id DESC LIMIT ?",
+        (kw, int(limit)),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def hunt_seen_add(origin: str) -> None:
     conn = connect()
     conn.execute(

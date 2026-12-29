@@ -1031,6 +1031,143 @@ class UlpHuntTests(unittest.TestCase):
         self.assertEqual(recent[-1]["hits"], 54, "most recent pass first")
         self.assertEqual(recent[-1]["names"], ["file_54.ulp"])
 
+    def test_smartdb_ulp_store_search(self):
+        """ulp_store_search finds stored ULPs by name substring (case-insensitive)."""
+        import smartdb
+        import time
+        # Clean slate
+        conn = smartdb.connect()
+        conn.execute("DELETE FROM stored_ulp")
+        conn.commit()
+        # Add some test rows
+        smartdb.ulp_store_add(123, "netflix_combo.ulp", 1000, "/data/d/123/a.ulp", time.time(), "tg:1:1")
+        smartdb.ulp_store_add(123, "Netflix_dumps.txt", 2000, "/data/d/123/b.ulp", time.time(), "tg:2:2")
+        smartdb.ulp_store_add(123, "hulu_stuff.ulp", 3000, "/data/d/123/c.ulp", time.time(), "tg:3:3")
+        smartdb.ulp_store_add(456, "amazon.ulp", 4000, "/data/d/456/d.ulp", time.time(), "tg:4:4")
+        conn.commit()
+
+        # Search case-insensitive
+        rows = smartdb.ulp_store_search("netflix", 10)
+        self.assertEqual(len(rows), 2, "netflix matches 2 rows (case-insensitive)")
+        self.assertTrue(all("netflix" in r["name"].lower() for r in rows))
+
+        rows = smartdb.ulp_store_search("NETFLIX", 10)
+        self.assertEqual(len(rows), 2)
+
+        rows = smartdb.ulp_store_search("hulu", 10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "hulu_stuff.ulp")
+
+        rows = smartdb.ulp_store_search("amazon", 10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["user_id"], 456, "different user_id works")
+
+        rows = smartdb.ulp_store_search("nonexistent", 10)
+        self.assertEqual(len(rows), 0)
+
+        # "ulp" substring matches 3 of 4 names (Netflix_dumps.txt doesn't have "ulp")
+        rows = smartdb.ulp_store_search("ulp", 10)
+        self.assertEqual(len(rows), 3)
+
+
+class LargeFileFollowUpTests(unittest.TestCase):
+    """Regression: after a restart, PicklePersistence restores user_data
+    (large_file + file_path → /tmp/combo_*/… — the /tmp file is wiped)
+    while /tmp is gone. Typing a keyword must NOT crash with
+    FileNotFoundError (owner bug report 2026-12, bot.py _process_keywords)."""
+
+    @staticmethod
+    def _fakes():
+        import types
+
+        msg = types.SimpleNamespace(
+            chat=types.SimpleNamespace(id=42),
+            replies=[],
+        )
+
+        async def _reply_text(text, **kw):
+            msg.replies.append(("text", text))
+
+        async def _reply_markdown(text, **kw):
+            msg.replies.append(("md", text))
+
+        msg.reply_text = _reply_text
+        msg.reply_markdown = _reply_markdown
+        update = types.SimpleNamespace(effective_message=msg)
+
+        class _Ctx:
+            pass
+        ctx = _Ctx()
+        ctx.user_data = {}
+        ctx.bot = types.SimpleNamespace()
+
+        async def _noop(*a, **k):
+            return None
+        ctx.bot.send_chat_action = _noop
+        return msg, ctx, update
+
+    def test_missing_file_guard_no_crash(self):
+        import asyncio
+        import shutil
+        import bot
+        msg, ctx, update = self._fakes()
+        tmp = tempfile.mkdtemp(prefix="combo_")
+        try:
+            fname = "mix 23.12 #1431.txt"
+            fpath = os.path.join(tmp, fname)
+            with open(fpath, "w", encoding="utf-8") as fh:
+                fh.write("a@netflix.com:user:pass\n")
+            # simulate restart: /tmp wiped but user_data (pickle) survives
+            shutil.rmtree(tmp)
+            ctx.user_data.update({
+                "large_file": True,
+                "file_path": fpath,
+                "file_name": fname,
+                "tmp_dir": tmp,
+                "combo_mode": "combo",
+            })
+            asyncio.run(bot._process_keywords(update, ctx, "netflix"))
+            # stale refs cleared, state back to IDLE, friendly notice sent
+            self.assertNotIn("large_file", ctx.user_data)
+            self.assertNotIn("file_path", ctx.user_data)
+            self.assertEqual(ctx.user_data.get("state"), "IDLE")
+            joined = " ".join(t for _, t in msg.replies)
+            self.assertIn("no longer on disk", joined)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_existing_file_path_still_works(self):
+        import asyncio
+        import shutil
+        import bot
+        msg, ctx, update = self._fakes()
+        tmp = tempfile.mkdtemp(prefix="combo_")
+        fname = "mix 23.12 #1431.txt"
+        fpath = os.path.join(tmp, fname)
+        with open(fpath, "w", encoding="utf-8") as fh:
+            fh.write("a@netflix.com:user:pass\nb@hulu.com:u:p\n")
+        ctx.user_data.update({
+            "large_file": True,
+            "file_path": fpath,
+            "file_name": fname,
+            "tmp_dir": tmp,
+            "combo_mode": "combo",
+        })
+        captured = {}
+
+        async def _fake_send_results(m, c, results, label, source):
+            captured["n"] = len(results)
+            captured["label"] = label
+        orig = bot._send_results
+        bot._send_results = _fake_send_results
+        try:
+            asyncio.run(bot._process_keywords(update, ctx, "netflix"))
+        finally:
+            bot._send_results = orig
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(captured.get("n"), 1, "netflix matched one combo")
+        self.assertEqual(ctx.user_data.get("state"), "WAIT_KEYWORD")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
