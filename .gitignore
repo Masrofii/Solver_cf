@@ -15,3 +15,6 @@ data/
 *.db-shm
 *.sqlite
 addr_config.json
+run_pool_login.py
+pool_login_input.txt
+pool_login_log.txt
