@@ -1,13 +1,14 @@
 """
-Optional: run once on your machine/host to generate a bot-wide user session string.
+Optional: run on your machine to add a downloader account to the fast ⚡ pool.
 
-  python3 bot/setup_session.py
+  python3 setup_session.py
 
-Copy the printed SESSION STRING and add it as an env var:
-  Key:   TELEGRAM_USER_SESSION
-  Value: <the printed string>
+Login with a phone number, enter the code, and the exported session string is
+APPENDED to owner_session.txt (one account per line — run it again for a
+second account, and it becomes a multi-account download pool).
 
-After that restart the bot — downloads will use your user account (full speed).
+Then commit + push owner_session.txt — tg_downloader.py auto-injects the
+whole pool on startup; no Render env var needed.
 """
 
 import asyncio
@@ -37,21 +38,35 @@ async def main():
     ) as client:
         session_string = await client.export_session_string()
 
-    # Save next to the script: tg_downloader.py auto-injects this file when
-    # TELEGRAM_USER_SESSION is not set, so committing it is all that's needed.
+    # Append to the pool file: tg_downloader.py auto-injects owner_session.txt
+    # (one session per line) when TELEGRAM_USER_SESSION is not set, so
+    # committing it is all that's needed. Re-running for another account
+    # just adds a line — the pool round-robins across all of them.
     session_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "owner_session.txt")
-    with open(session_path, "w", encoding="utf-8") as f:
-        f.write(session_string)
+    existing: list[str] = []
+    if os.path.exists(session_path):
+        with open(session_path, "r", encoding="utf-8") as f:
+            existing = [ln.strip() for ln in f if ln.strip()]
+    if session_string in existing:
+        print("\nThis account is already in the pool — nothing to do.")
+    else:
+        with open(session_path, "a", encoding="utf-8") as f:
+            f.write("\n" if existing else "")   # separator when file not empty
+            f.write(session_string)
+            f.write("\n")
+        existing.append(session_string)
 
     print("\n" + "=" * 55)
-    print(" SESSION STRING saved to: " + session_path)
+    print(" POOL now has %d downloader account(s)" % len(existing))
+    print(" SESSION STRING appended to: " + session_path)
     print("=" * 55)
     print("It is also printed below:")
     print(session_string)
     print("\nInject it into the live bot (pick one):")
     print("  1. git add owner_session.txt + commit + push  → auto-deploys,")
-    print("     the downloader picks the file up on startup (no env var).")
-    print("  2. Render dashboard → Environment → TELEGRAM_USER_SESSION = the string.")
+    print("     the downloader round-robins the whole pool (no env var).")
+    print("  2. Render dashboard → TELEGRAM_EXTRA_SESSIONS = the string")
+    print("     (or TELEGRAM_USER_SESSION for the primary account).")
     print("  3. Paste it into the bot:  /connect <string>")
 
 

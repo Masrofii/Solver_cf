@@ -27,21 +27,51 @@ logger = logging.getLogger(__name__)
 _API_ID       = int(os.getenv("TELEGRAM_API_ID",  "2040"))
 _API_HASH     = os.getenv("TELEGRAM_API_HASH",     "b18441a1ff607e10a989891a5462e627")
 _BOT_TOKEN    = os.environ["TELEGRAM_BOT_TOKEN"]
-_USER_SESSION = os.getenv("TELEGRAM_USER_SESSION", "")
-# Fallback: an injected session file sitting next to the code. Lets the fast
-# ⚡ path work without any dashboard env var: regenerate owner_session.txt
-# locally (setup_session.py), commit+push it, and it ships with the deploy.
 _SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "owner_session.txt")
-if not _USER_SESSION:
+
+
+def _read_session_file() -> list[str]:
+    """Injected session file next to the code (ships with the deploy).
+
+    Lets the fast ⚡ path work without any dashboard env var:
+    setup_session.py appends fresh strings here, commit+push, done.
+    One session per line.
+    """
+    out: list[str] = []
     try:
         if os.path.exists(_SESSION_FILE):
-            with open(_SESSION_FILE, "r", encoding="utf-8") as _f:
-                _USER_SESSION = _f.read().strip()
-            if _USER_SESSION:
-                logger.info("⚡ session injected from file %s (%d chars)",
-                            _SESSION_FILE, len(_USER_SESSION))
+            with open(_SESSION_FILE, "r", encoding="utf-8") as f:
+                out = [ln.strip() for ln in f if ln.strip()]
+            if out:
+                logger.info("⚡ injected %d session(s) from file %s", len(out), _SESSION_FILE)
     except Exception as _e:
         logger.warning("Could not read session file %s: %s", _SESSION_FILE, _e)
+    return out
+
+
+def _build_pool_sessions(env_main: str, env_extra: str, file_sessions: list[str]) -> list[str]:
+    """Ordered, deduped pool of downloader accounts. Env wins, file last."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for s in (env_main + "\n" + env_extra + "\n" + "\n".join(file_sessions)).splitlines():
+        s = s.strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+# Multi-account download pool: EVERY session here is a ⚡ downloader and
+# concurrent files are spread across the accounts round-robin, so total
+# throughput scales with the number of live user sessions.
+_pool_sessions: list[str] = _build_pool_sessions(
+    os.getenv("TELEGRAM_USER_SESSION", ""),
+    os.getenv("TELEGRAM_EXTRA_SESSIONS", ""),
+    _read_session_file(),
+)
+
+# Primary downloader = first pool member (also what auto-hunt / warmup use).
+_USER_SESSION = _pool_sessions[0] if _pool_sessions else ""
 
 _BOT_ID       = int(_BOT_TOKEN.split(":")[0])
 _BOT_USERNAME: str = ""   # set at startup via set_bot_username()
@@ -70,6 +100,13 @@ _user_clients: dict[str, Client] = {}
 # that account's user id (hash(session) -> uid) — the fast-path forward
 # chain must target the account that actually downloads, not a different one
 _client_uids:  dict[str, int] = {}
+
+# download-pool bookkeeping: which pool accounts are started / uid / busy
+_pool_clients:  dict[str, Client] = {}
+_pool_uids:     dict[str, int] = {}
+_pool_inflight: dict[str, int] = {}
+_pool_bad: set[str] = set()
+_pool_rr: int = 0
 
 
 def _session_key(session: str) -> str:
@@ -160,6 +197,69 @@ async def _get_user_client(
         return cl, uid
 
 
+async def _ensure_pool_client(session: str) -> tuple[Client | None, int]:
+    """Start + resolve uid for one pool session (no in-flight accounting)."""
+    key = _session_key(session)
+    if key in _pool_bad:
+        return None, 0
+    if _USER_SESSION and key == _session_key(_USER_SESSION):
+        # Primary account: share the single _user_client (auto-hunt uses it
+        # too — two live clients on one session fight over the auth key).
+        cl, uid = await _get_user_client()
+        if cl is None:
+            _pool_bad.add(key)
+            logger.warning("Primary pool session failed to start — excluded from rotation")
+            return None, 0
+        return cl, uid
+    async with _user_lock:
+        cl = _pool_clients.get(key)
+        if cl is not None and cl.is_connected:
+            uid = _pool_uids.get(key, 0)
+            if uid:
+                return cl, uid
+        if cl is None or not cl.is_connected:
+            cl = await _start_user_client(session)
+            if cl is None:
+                _pool_bad.add(key)
+                logger.warning("Pool session %s failed to start — excluded from rotation",
+                               key[:8])
+                return None, 0
+            _pool_clients[key] = cl
+            logger.info("Pool MTProto client started (%s)", key[:8])
+        uid = _pool_uids.get(key, 0)
+        if not uid:
+            uid = await _resolve_client_uid(cl)
+            _pool_uids[key] = uid
+        return cl, uid
+
+
+async def _acquire_pool() -> tuple[Client | None, int, str]:
+    """Pick the next pool account (round-robin, least-busy first) for one
+    download. Returns (client, uid, key); key="" when no session is usable.
+    The caller MUST _release_pool(key) when the attempt is done."""
+    global _pool_rr
+    n = len(_pool_sessions)
+    if n == 0:
+        return None, 0, ""
+    for i in range(n):
+        s = _pool_sessions[(_pool_rr + i) % n]
+        key = _session_key(s)
+        cl, uid = await _ensure_pool_client(s)
+        if cl is None or not uid:
+            continue
+        _pool_rr = (_pool_rr + i + 1) % n
+        _pool_inflight[key] = _pool_inflight.get(key, 0) + 1
+        logger.info("⚡ pool pick %s (in-flight=%d, pool=%d)",
+                    key[:8], _pool_inflight[key], n)
+        return cl, uid, key
+    return None, 0, ""
+
+
+def _release_pool(key: str) -> None:
+    if key:
+        _pool_inflight[key] = max(0, _pool_inflight.get(key, 1) - 1)
+
+
 async def _get_bot_client() -> Client:
     global _bot_client
     async with _bot_lock:
@@ -221,10 +321,16 @@ async def download_tg_file(
     if dest_dir:
         os.makedirs(dest_dir, exist_ok=True)
 
-    user_cl, dl_uid = await _get_user_client(session_string)
-    logger.info("Download: user_cl=%s dl_uid=%s fwd=%s/%s msg=%s chat=%s",
+    release_key = ""
+    if session_string:
+        # per-user /login session: use it directly, not the shared pool
+        user_cl, dl_uid = await _get_user_client(session_string)
+    else:
+        user_cl, dl_uid, release_key = await _acquire_pool()
+    logger.info("Download: user_cl=%s dl_uid=%s key=%s fwd=%s/%s msg=%s chat=%s",
                 "set" if user_cl else "None",
                 dl_uid or "?",
+                release_key[:8] if release_key else "-",
                 fwd_chat_id, fwd_message_id, message_id, chat_id)
 
     fast_fail = None   # why the fast path failed — surfaced in the mode label
@@ -309,6 +415,7 @@ async def download_tg_file(
                         if result and sz > 1024:
                             os.replace(result, dest_path)
                             logger.info("Downloaded via user session ⚡ (double-forward)")
+                            _release_pool(release_key)
                             return dest_path
                         if result and os.path.exists(result):
                             os.remove(result)
@@ -341,6 +448,7 @@ async def download_tg_file(
                     if result and sz > 1024:
                         os.replace(result, dest_path)
                         logger.info("Downloaded via user session ⚡ (fwd channel)")
+                        _release_pool(release_key)
                         return dest_path
                     if result and os.path.exists(result):
                         os.remove(result)
@@ -350,6 +458,7 @@ async def download_tg_file(
                 logger.warning("User client fwd channel failed: %s", e)
 
     # ── Fallback: bot client ───────────────────────────────────────────────
+    _release_pool(release_key)   # free the pool account before the slow path
     if not (user_cl and dl_uid):
         label = "bot client (no ⚡ session)"
     elif fast_fail:
@@ -389,18 +498,24 @@ async def download_tg_file(
 def using_user_session() -> bool:
     if _USER_SESSION and _user_client and _user_client.is_connected:
         return True
-    return any(c.is_connected for c in _user_clients.values())
+    return any(c.is_connected for c in _user_clients.values()) or \
+        any(c.is_connected for c in _pool_clients.values())
 
 
 async def warmup_client():
     global _USER_SESSION_UID
     try:
-        if _USER_SESSION:
-            cl, uid = await _get_user_client()
-            if cl:
-                _USER_SESSION_UID = uid
-                logger.info("MTProto user session warmed up (fast mode ⚡) uid=%d",
-                            uid or "?")
+        if _pool_sessions:
+            ok = 0
+            for s in _pool_sessions:
+                cl, uid = await _ensure_pool_client(s)
+                if cl:
+                    ok += 1
+                    if s == _USER_SESSION:
+                        _USER_SESSION_UID = uid
+            if ok:
+                logger.info("MTProto pool warmed up (fast mode ⚡) %d/%d account(s) live",
+                            ok, len(_pool_sessions))
                 return
         await _get_bot_client()
         logger.info("MTProto client warmed up (bot session)")
@@ -410,12 +525,20 @@ async def warmup_client():
 
 async def stop_client():
     global _bot_client, _user_client
-    for cl in [_bot_client, _user_client, *_user_clients.values()]:
-        if cl and cl.is_connected:
-            try:
-                await cl.stop()
-            except Exception:
-                pass
+    seen: set[int] = set()
+    for cl in [_bot_client, _user_client,
+               *_user_clients.values(), *_pool_clients.values()]:
+        if not (cl and cl.is_connected) or id(cl) in seen:
+            continue
+        seen.add(id(cl))
+        try:
+            await cl.stop()
+        except Exception:
+            pass
     _bot_client = _user_client = None
     _user_clients.clear()
     _client_uids.clear()
+    _pool_clients.clear()
+    _pool_uids.clear()
+    _pool_inflight.clear()
+    _pool_bad.clear()

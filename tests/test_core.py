@@ -1169,5 +1169,155 @@ class LargeFileFollowUpTests(unittest.TestCase):
         self.assertEqual(ctx.user_data.get("state"), "WAIT_KEYWORD")
 
 
+def _import_tg_downloader():
+    """Import tg_downloader the way the bot process does: pyrogram needs a
+    live event loop at import time on Python >= 3.12, and the module reads
+    TELEGRAM_BOT_TOKEN eagerly."""
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+    os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456:test")
+    import tg_downloader
+    return tg_downloader
+
+
+class PoolBuildTests(unittest.TestCase):
+    """Multi-account download pool: env/file construction + dedupe."""
+
+    def test_env_wins_file_last(self):
+        td = _import_tg_downloader()
+        self.assertEqual(
+            td._build_pool_sessions("A\nB", "B\nC", ["C", "D"]),
+            ["A", "B", "C", "D"],
+            "order = env main, env extra, file — deduped, first wins")
+
+    def test_blank_lines_dropped(self):
+        td = _import_tg_downloader()
+        self.assertEqual(td._build_pool_sessions("  \n\nA", "", [""]), ["A"])
+        self.assertEqual(td._build_pool_sessions("", "", []), [])
+
+
+class PoolAcquireTests(unittest.IsolatedAsyncioTestCase):
+    """Round-robin pick / in-flight bookkeeping / bad-session skipping."""
+
+    def setUp(self):
+        self.td = _import_tg_downloader()
+        td = self.td
+        self._saved = {
+            "sessions": list(td._pool_sessions),
+            "rr": td._pool_rr,
+            "inflight": dict(td._pool_inflight),
+            "bad": set(td._pool_bad),
+            "ensure": td._ensure_pool_client,
+        }
+        td._pool_sessions = ["s1", "s2", "s3"]
+        td._pool_rr = 0
+        td._pool_bad.clear()
+        td._pool_inflight.clear()
+
+        class FakeCl:
+            is_connected = True
+
+        async def fake_ensure(session):
+            key = td._session_key(session)
+            if key in td._pool_bad:
+                return None, 0
+            return FakeCl(), 9000
+        td._ensure_pool_client = fake_ensure
+
+    def tearDown(self):
+        td = self.td
+        s = self._saved
+        td._pool_sessions = s["sessions"]
+        td._pool_rr = s["rr"]
+        td._pool_inflight.clear()
+        td._pool_inflight.update(s["inflight"])
+        td._pool_bad.clear()
+        td._pool_bad.update(s["bad"])
+        td._ensure_pool_client = s["ensure"]
+
+    async def test_empty_pool(self):
+        self.td._pool_sessions = []
+        cl, uid, key = await self.td._acquire_pool()
+        self.assertIsNone(cl)
+        self.assertEqual(uid, 0)
+        self.assertEqual(key, "")
+
+    async def test_rotation_and_inflight(self):
+        td = self.td
+        picked = []
+        for _ in range(4):
+            cl, uid, key = await td._acquire_pool()
+            picked.append(key)
+            self.assertIsNotNone(cl)
+            self.assertEqual(uid, 9000)
+        k1, k2, k3 = (td._session_key(s) for s in ["s1", "s2", "s3"])
+        self.assertEqual(picked, [k1, k2, k3, k1], "round-robin, wraps")
+        self.assertEqual(td._pool_inflight.get(k1), 2)
+        self.assertEqual(td._pool_inflight.get(k2), 1)
+        self.assertEqual(td._pool_inflight.get(k3), 1)
+        td._release_pool(k1)
+        self.assertEqual(td._pool_inflight.get(k1), 1)
+        td._release_pool(k1)
+        self.assertEqual(td._pool_inflight.get(k1), 0)
+        # releasing an unknown/empty key is a no-op
+        td._release_pool("")
+        td._release_pool(k2)
+        td._release_pool(k2)
+        self.assertEqual(td._pool_inflight.get(k2), 0)
+
+    async def test_skips_bad_sessions(self):
+        td = self.td
+        bad_key = td._session_key("s2")
+        td._pool_bad.add(bad_key)
+        picked = []
+        for _ in range(4):
+            _, _, key = await td._acquire_pool()
+            picked.append(key)
+        k1, k3 = td._session_key("s1"), td._session_key("s3")
+        self.assertEqual(picked, [k1, k3, k1, k3], "bad account skipped")
+
+
+class PoolPrimaryTests(unittest.IsolatedAsyncioTestCase):
+    """Primary pool member shares the single _user_client (auth-key safety)."""
+
+    def setUp(self):
+        self.td = _import_tg_downloader()
+        self._saved_ensure = self.td._ensure_pool_client
+        self._saved_user = self.td._get_user_client
+        self._saved_primary = self.td._USER_SESSION
+        self._saved_bad = set(self.td._pool_bad)
+
+    def tearDown(self):
+        td = self.td
+        td._ensure_pool_client = self._saved_ensure
+        td._get_user_client = self._saved_user
+        td._USER_SESSION = self._saved_primary
+        td._pool_bad.clear()
+        td._pool_bad.update(self._saved_bad)
+
+    async def test_primary_delegates_to_user_client(self):
+        td = self.td
+
+        class FakeCl:
+            is_connected = True
+
+        calls = []
+
+        async def fake_get_user_client(session_string=None):
+            calls.append(session_string)
+            return FakeCl(), 42
+
+        td._get_user_client = fake_get_user_client
+        td._USER_SESSION = "P"
+        cl, uid = await td._ensure_pool_client("P")
+        self.assertIsNotNone(cl)
+        self.assertEqual(uid, 42)
+        self.assertEqual(calls, [None], "primary uses the shared user client")
+        self.assertIsNone(td._pool_clients.get(td._session_key("P")),
+                          "no second pool-side client for the same session")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
