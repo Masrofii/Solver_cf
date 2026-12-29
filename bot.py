@@ -1360,7 +1360,7 @@ async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         hit = hits[idx - 1]
         from tg_downloader import _get_user_client
-        client = await _get_user_client(None)
+        client, _ = await _get_user_client(None)
         if client is None:
             await update.message.reply_text(
                 "❌ No user session available — add the TELEGRAM_USER_SESSION "
@@ -1400,7 +1400,7 @@ async def cmd_hunt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # ── scan ──────────────────────────────────────────────────────────────
     pattern = args[1] if len(args) >= 2 else "ulp"
     from tg_downloader import _get_user_client
-    client = await _get_user_client(None)
+    client, _ = await _get_user_client(None)
     if client is None:
         await update.message.reply_text(
             "❌ No user session available — add the TELEGRAM_USER_SESSION "
@@ -1463,7 +1463,7 @@ async def cmd_huntc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ref = args[1]
     pattern = args[2] if len(args) >= 3 else "ulp"
     from tg_downloader import _get_user_client
-    client = await _get_user_client(None)
+    client, _ = await _get_user_client(None)
     if client is None:
         await update.message.reply_text(
             "❌ No user session available — add the TELEGRAM_USER_SESSION "
@@ -1540,7 +1540,7 @@ async def auto_hunt_run(bot) -> None:
     from tg_downloader import _get_user_client
     if os.environ.get("HUNT_AUTO_ENABLE", "1") == "0":
         return
-    client = await _get_user_client(None)
+    client, _ = await _get_user_client(None)
     if client is None:
         logger.info("auto-hunt: no user session — skipping")
         return
@@ -1971,7 +1971,7 @@ async def _import_session(update: Update, uid: int, raw: str):
         f"{e('info')} Connecting to Telegram with this session to confirm it's live.")
     try:
         from tg_downloader import _get_user_client
-        cl = await _get_user_client(session)
+        cl, _ = await _get_user_client(session)
         if cl is None:
             raise RuntimeError("session rejected by Telegram (invalid or logged out)")
         me = await cl.get_me()

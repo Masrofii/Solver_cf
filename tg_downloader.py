@@ -53,6 +53,9 @@ _COMMON = dict(
 
 # per-user sessions collected through /login  (hash(session) -> Client)
 _user_clients: dict[str, Client] = {}
+# that account's user id (hash(session) -> uid) — the fast-path forward
+# chain must target the account that actually downloads, not a different one
+_client_uids:  dict[str, int] = {}
 
 
 def _session_key(session: str) -> str:
@@ -67,10 +70,10 @@ async def _start_user_client(session_string: str) -> Client | None:
             name=":memory:",
             session_string=session_string,
             in_memory=True,
-            workers=64,
+            workers=128,
         )
         try:
-            cl = Client(**kwargs, max_concurrent_transmissions=50)
+            cl = Client(**kwargs, max_concurrent_transmissions=128)
         except TypeError:
             cl = Client(**kwargs)
         await cl.start()
@@ -80,34 +83,67 @@ async def _start_user_client(session_string: str) -> Client | None:
         return None
 
 
-async def _get_user_client(session_string: str | None = None) -> Client | None:
-    """Return the MTProto client for a session string.
+async def _resolve_client_uid(cl: Client) -> int:
+    """This client's own account id — the target of the fast-path forward.
+
+    Resolved at client start (not only by the background warmup task), so a
+    download that lands before warm-up finishes still gets the fast path.
+    """
+    try:
+        me = await cl.get_me()
+        return int(me.id)
+    except Exception:
+        return 0
+
+
+async def _get_user_client(
+    session_string: str | None = None,
+) -> tuple[Client | None, int]:
+    """Return (client, account_uid) for a session string.
 
     • session_string given (from /login, stored in smartdb) → that account
     • otherwise the bot-wide TELEGRAM_USER_SESSION
+
+    The uid is the downloading account's own user id; returning it here
+    (instead of relying on the global _USER_SESSION_UID) keeps per-user
+    /login sessions from pointing the forward chain at the wrong account.
     """
-    global _user_client
+    global _user_client, _USER_SESSION_UID
 
     if session_string:
         key = _session_key(session_string)
         async with _user_lock:
             cl = _user_clients.get(key)
-            if cl is not None and cl.is_connected:
-                return cl
-            cl = await _start_user_client(session_string)
-            if cl is not None:
-                _user_clients[key] = cl
-                logger.info("Per-user MTProto client started (%s)", key[:6])
-            return cl
+            uid = _client_uids.get(key, 0)
+            if cl is not None and cl.is_connected and uid:
+                return cl, uid
+            if cl is None or not cl.is_connected:
+                cl = await _start_user_client(session_string)
+            if cl is None:
+                return None, 0
+            _user_clients[key] = cl
+            if not uid:
+                uid = await _resolve_client_uid(cl)
+                _client_uids[key] = uid
+            logger.info("Per-user MTProto client ready (%s) uid=%d", key[:6], uid)
+            return cl, uid
 
     if not _USER_SESSION:
-        return None
+        return None, 0
     async with _user_lock:
-        if _user_client is None or not _user_client.is_connected:
-            _user_client = await _start_user_client(_USER_SESSION)
-            if _user_client is not None:
+        cl = _user_client
+        if cl is None or not cl.is_connected:
+            cl = await _start_user_client(_USER_SESSION)
+            if cl is not None:
+                _user_client = cl
                 logger.info("User MTProto client started (fast mode)")
-    return _user_client
+        uid = _USER_SESSION_UID
+        if cl is not None and not uid:
+            uid = await _resolve_client_uid(cl)
+            _USER_SESSION_UID = uid
+        if cl is None:
+            return None, 0
+        return cl, uid
 
 
 async def _get_bot_client() -> Client:
@@ -122,7 +158,7 @@ async def _get_bot_client() -> Client:
                 workers=526,
             )
             try:
-                _bot_client = Client(**kwargs, max_concurrent_transmissions=50)
+                _bot_client = Client(**kwargs, max_concurrent_transmissions=128)
             except TypeError:
                 _bot_client = Client(**kwargs)
             await _bot_client.start()
@@ -171,13 +207,13 @@ async def download_tg_file(
     if dest_dir:
         os.makedirs(dest_dir, exist_ok=True)
 
-    user_cl = await _get_user_client(session_string)
-    logger.info("Download: user_cl=%s uid=%s fwd=%s/%s msg=%s chat=%s",
+    user_cl, dl_uid = await _get_user_client(session_string)
+    logger.info("Download: user_cl=%s dl_uid=%s fwd=%s/%s msg=%s chat=%s",
                 "set" if user_cl else "None",
-                _USER_SESSION_UID or "?",
+                dl_uid or "?",
                 fwd_chat_id, fwd_message_id, message_id, chat_id)
 
-    if user_cl and _USER_SESSION_UID:
+    if user_cl and dl_uid:
         # ── Attempt A: bot forwards message → user session downloads ───────
         # Bot sends the message to the user session account's inbox.
         # The user session then downloads from its own received copy —
@@ -185,10 +221,10 @@ async def download_tg_file(
         if chat_id and message_id:
             try:
                 bot_cl_tmp = await _get_bot_client()
-                logger.info("Forwarding msg=%d from chat=%s to user_session uid=%d",
-                            message_id, chat_id, _USER_SESSION_UID)
+                logger.info("Forwarding msg=%d from chat=%s to downloader uid=%d",
+                            message_id, chat_id, dl_uid)
                 fwd = await bot_cl_tmp.forward_messages(
-                    chat_id=_USER_SESSION_UID,
+                    chat_id=dl_uid,
                     from_chat_id=chat_id,
                     message_ids=message_id,
                 )
@@ -213,7 +249,7 @@ async def download_tg_file(
                     bot_peer = _BOT_ID
                     try:
                         saved = await user_cl.forward_messages(
-                            chat_id=_USER_SESSION_UID,   # Saved Messages
+                            chat_id=dl_uid,   # the downloader's own Saved Messages
                             from_chat_id=bot_peer,
                             message_ids=[fwd_id],
                         )
@@ -241,9 +277,9 @@ async def download_tg_file(
                         except Exception:
                             pass
                         try:
-                            # user_saved_msg.id is in Saved Messages
+                            # user_saved_msg.id is in the downloader's Saved Messages
                             await user_cl.delete_messages(
-                                _USER_SESSION_UID, [user_saved_msg.id]
+                                dl_uid, [user_saved_msg.id]
                             )
                         except Exception:
                             pass
@@ -325,18 +361,11 @@ async def warmup_client():
     global _USER_SESSION_UID
     try:
         if _USER_SESSION:
-            cl = await _get_user_client()
+            cl, uid = await _get_user_client()
             if cl:
-                try:
-                    me = await cl.get_me()
-                    _USER_SESSION_UID = me.id
-                    logger.info("User session account: id=%d name=%s %s",
-                                me.id,
-                                me.first_name or "",
-                                f"@{me.username}" if me.username else "")
-                except Exception as e:
-                    logger.warning("Could not get user session account info: %s", e)
-                logger.info("MTProto client warmed up (user session — fast mode ⚡)")
+                _USER_SESSION_UID = uid
+                logger.info("MTProto user session warmed up (fast mode ⚡) uid=%d",
+                            uid or "?")
                 return
         await _get_bot_client()
         logger.info("MTProto client warmed up (bot session)")
@@ -354,3 +383,4 @@ async def stop_client():
                 pass
     _bot_client = _user_client = None
     _user_clients.clear()
+    _client_uids.clear()
