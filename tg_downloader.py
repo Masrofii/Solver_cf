@@ -213,6 +213,7 @@ async def download_tg_file(
                 dl_uid or "?",
                 fwd_chat_id, fwd_message_id, message_id, chat_id)
 
+    fast_fail = None   # why the fast path failed — surfaced in the mode label
     if user_cl and dl_uid:
         # ── Attempt A: bot forwards message → user session downloads ───────
         # Bot sends the message to the user session account's inbox.
@@ -247,18 +248,26 @@ async def download_tg_file(
                     # needed, no stale file_reference from the bot session.
                     user_saved_msg = None
                     bot_peer = _BOT_ID
-                    try:
-                        saved = await user_cl.forward_messages(
-                            chat_id=dl_uid,   # the downloader's own Saved Messages
-                            from_chat_id=bot_peer,
-                            message_ids=[fwd_id],
-                        )
-                        user_saved_msg = saved[0] if isinstance(saved, (list, tuple)) else saved
-                        logger.info("User session saved-msgs copy: id=%s doc=%s",
-                                    getattr(user_saved_msg, "id", None),
-                                    type(getattr(user_saved_msg, "document", None)).__name__)
-                    except Exception as e:
-                        logger.warning("User session forward-to-saved failed: %s", e)
+                    for _attempt in range(3):
+                        try:
+                            saved = await user_cl.forward_messages(
+                                chat_id=dl_uid,   # the downloader's own Saved Messages
+                                from_chat_id=bot_peer,
+                                message_ids=[fwd_id],
+                            )
+                            cand = saved[0] if isinstance(saved, (list, tuple)) else saved
+                            if cand and not getattr(cand, "empty", False):
+                                user_saved_msg = cand
+                                break
+                        except Exception as e:
+                            logger.warning("User session forward-to-saved attempt %d failed: %s",
+                                         _attempt + 1, e)
+                        if _attempt < 2:
+                            await asyncio.sleep(2.0)   # propagation / flood-wait backoff
+                        logger.info("User session saved-msgs copy attempt %d: %s",
+                                    _attempt + 1,
+                                    "OK id=%s" % getattr(user_saved_msg, "id", "?")
+                                    if user_saved_msg else "empty")
 
                     if user_saved_msg and not getattr(user_saved_msg, "empty", False):
                         await _notify_mode("user session ⚡")
@@ -289,12 +298,16 @@ async def download_tg_file(
                             return dest_path
                         if result and os.path.exists(result):
                             os.remove(result)
+                        fast_fail = "saved dl empty"
                         logger.warning("User session double-forward download empty (size=%d)", sz)
                     else:
+                        fast_fail = "saved copy failed"
                         logger.warning("User session saved-msgs copy failed or empty")
                 else:
+                    fast_fail = "fwd empty"
                     logger.warning("forward_messages returned empty/None")
             except Exception as e:
+                fast_fail = f"fwd: {e}"
                 logger.warning("Bot-forward fast path failed: %s", e)
 
         # ── Attempt B: original channel message (if forwarded from channel) ─
@@ -317,12 +330,20 @@ async def download_tg_file(
                         return dest_path
                     if result and os.path.exists(result):
                         os.remove(result)
+                        fast_fail = "channel dl empty"
             except Exception as e:
+                fast_fail = f"channel: {e}"
                 logger.warning("User client fwd channel failed: %s", e)
 
     # ── Fallback: bot client ───────────────────────────────────────────────
-    logger.info("Downloading via bot client")
-    await _notify_mode("bot client")
+    if not (user_cl and dl_uid):
+        label = "bot client (no ⚡ session)"
+    elif fast_fail:
+        label = f"bot client ({fast_fail})"
+    else:
+        label = "bot client"
+    logger.info("Downloading via bot client — %s", label)
+    await _notify_mode(label)
     bot_cl = await _get_bot_client()
 
     if chat_id and message_id:
