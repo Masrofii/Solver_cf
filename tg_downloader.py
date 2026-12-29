@@ -28,6 +28,20 @@ _API_ID       = int(os.getenv("TELEGRAM_API_ID",  "2040"))
 _API_HASH     = os.getenv("TELEGRAM_API_HASH",     "b18441a1ff607e10a989891a5462e627")
 _BOT_TOKEN    = os.environ["TELEGRAM_BOT_TOKEN"]
 _USER_SESSION = os.getenv("TELEGRAM_USER_SESSION", "")
+# Fallback: an injected session file sitting next to the code. Lets the fast
+# ⚡ path work without any dashboard env var: regenerate owner_session.txt
+# locally (setup_session.py), commit+push it, and it ships with the deploy.
+_SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "owner_session.txt")
+if not _USER_SESSION:
+    try:
+        if os.path.exists(_SESSION_FILE):
+            with open(_SESSION_FILE, "r", encoding="utf-8") as _f:
+                _USER_SESSION = _f.read().strip()
+            if _USER_SESSION:
+                logger.info("⚡ session injected from file %s (%d chars)",
+                            _SESSION_FILE, len(_USER_SESSION))
+    except Exception as _e:
+        logger.warning("Could not read session file %s: %s", _SESSION_FILE, _e)
 
 _BOT_ID       = int(_BOT_TOKEN.split(":")[0])
 _BOT_USERNAME: str = ""   # set at startup via set_bot_username()

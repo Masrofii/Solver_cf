@@ -37,15 +37,22 @@ async def main():
     ) as client:
         session_string = await client.export_session_string()
 
+    # Save next to the script: tg_downloader.py auto-injects this file when
+    # TELEGRAM_USER_SESSION is not set, so committing it is all that's needed.
+    session_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "owner_session.txt")
+    with open(session_path, "w", encoding="utf-8") as f:
+        f.write(session_string)
+
     print("\n" + "=" * 55)
-    print(" SESSION STRING (copy everything between the lines):")
+    print(" SESSION STRING saved to: " + session_path)
     print("=" * 55)
+    print("It is also printed below:")
     print(session_string)
-    print("=" * 55)
-    print("\nAdd this as a Replit secret:")
-    print("  Key:   TELEGRAM_USER_SESSION")
-    print("  Value: <the string above>")
-    print("\nThen restart the bot.")
+    print("\nInject it into the live bot (pick one):")
+    print("  1. git add owner_session.txt + commit + push  → auto-deploys,")
+    print("     the downloader picks the file up on startup (no env var).")
+    print("  2. Render dashboard → Environment → TELEGRAM_USER_SESSION = the string.")
+    print("  3. Paste it into the bot:  /connect <string>")
 
 
 if __name__ == "__main__":
