@@ -1169,6 +1169,45 @@ class LargeFileFollowUpTests(unittest.TestCase):
         self.assertEqual(captured.get("n"), 1, "netflix matched one combo")
         self.assertEqual(ctx.user_data.get("state"), "WAIT_KEYWORD")
 
+    def test_multi_keyword_with_specials(self):
+        import asyncio
+        import shutil
+        import bot
+        msg, ctx, update = self._fakes()
+        tmp = tempfile.mkdtemp(prefix="combo_")
+        fname = "mix.txt"
+        fpath = os.path.join(tmp, fname)
+        with open(fpath, "w", encoding="utf-8") as fh:
+            fh.write(
+                "https://netflix.com:a@b.com:pw123\n"
+                "1.2.3.4:22\n"
+                "api_key=abcdef1234567890XYZ\n"
+            )
+        ctx.user_data.update({
+            "large_file": True,
+            "file_path": fpath,
+            "file_name": fname,
+            "tmp_dir": tmp,
+            "combo_mode": "combo",
+        })
+        captured = []
+
+        async def _fake_send_results(m, c, results, label, source):
+            captured.append((label, list(results)))
+        orig = bot._send_results
+        bot._send_results = _fake_send_results
+        try:
+            asyncio.run(bot._process_keywords(update, ctx, "netflix, ip, ssh, api"))
+        finally:
+            bot._send_results = orig
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual([lab for lab, _ in captured],
+                         ['"netflix"', "IP:PORT", "IP:22", "API Keys"])
+        self.assertEqual(captured[0][1], ["a@b.com:pw123"])
+        self.assertEqual(captured[1][1], ["1.2.3.4:22"])
+        self.assertEqual(captured[2][1], ["1.2.3.4:22"])
+        self.assertIn("api_key=abcdef1234567890XYZ", captured[3][1])
+
 
 def _import_tg_downloader():
     """Import tg_downloader the way the bot process does: pyrogram needs a
@@ -1462,6 +1501,110 @@ class DownloadFastPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, dest)
         self.assertEqual(seen["bot_download"], 1, "bot client fallback used")
         self.assertEqual(seen["labels"][-1], "bot client (user fetch failed)")
+
+
+class SpecialExtractTests(unittest.TestCase):
+    """IP:PORT (+ SSH creds) and API key/token special extractors."""
+
+    def test_ip_ports_all_and_ssh_only(self):
+        import combo
+        lines = [
+            "1.2.3.4:22",
+            "ssh://root:toor@5.6.7.8:22",
+            "admin:hunter2@9.9.9.9:2222",
+            "10.0.0.5:3389:Administrator:Pass123",
+            "bad 999.1.1.1:22 and 1.2.3.4:99999",
+            "proxy [2001:db8::1]:443",
+            "same 1.2.3.4:22",
+        ]
+        all_ips, label = combo.extract_ip_ports(lines)
+        self.assertEqual(label, "IP:PORT")
+        self.assertEqual(all_ips, [
+            "1.2.3.4:22",
+            "ssh://root:toor@5.6.7.8:22",
+            "admin:hunter2@9.9.9.9:2222",
+            "Administrator:Pass123@10.0.0.5:3389",
+            "[2001:db8::1]:443",
+        ])
+        ssh_only, ssh_label = combo.extract_ip_ports(lines, port_filter={22})
+        self.assertEqual(ssh_label, "IP:22")
+        self.assertEqual(ssh_only, ["1.2.3.4:22", "ssh://root:toor@5.6.7.8:22"])
+
+    def test_api_keys(self):
+        import combo
+        lines = [
+            "openai=sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+            "telegram 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+            'api_key="abcdef1234567890XYZ"',
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc",
+            "api_key=your_api_key_here_123456",
+            "duplicate sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+        ]
+        res, label = combo.extract_api_keys(lines)
+        self.assertEqual(label, "API Keys")
+        self.assertIn("sk-proj-abcdefghijklmnopqrstuvwxyz123456", res)
+        self.assertIn("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw", res)
+        self.assertIn("api_key=abcdef1234567890XYZ", res)
+        self.assertIn("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc", res)
+        self.assertFalse(any("your_api_key" in r for r in res))
+        self.assertEqual(res.count("sk-proj-abcdefghijklmnopqrstuvwxyz123456"), 1)
+
+    def test_aliases_and_dispatch(self):
+        import combo
+        for kw in ("ip", "IP:PORT", "ipport", "ips"):
+            self.assertEqual(combo.special_kind(kw), "ip")
+        self.assertEqual(combo.special_kind("ssh"), "ssh")
+        self.assertEqual(combo.special_kind("api_keys"), "api")
+        self.assertIsNone(combo.special_kind("netflix"))
+        self.assertIsNone(combo.special_kind("api.example.com"))
+        self.assertEqual(combo.extract_special(["1.2.3.4:22"], "ssh")[0], ["1.2.3.4:22"])
+
+
+class KeywordParsingTests(unittest.TestCase):
+    """Multi-keyword input + safe output filenames."""
+
+    def test_parse_keywords(self):
+        import bot
+        self.assertEqual(
+            bot.parse_keywords("netflix, spotify؛ gmail.com\nfoo | netflix ; api"),
+            ["netflix", "spotify", "gmail.com", "foo", "api"],
+        )
+        self.assertEqual(bot.parse_keywords(" te.eg "), ["te.eg"])
+        self.assertEqual(bot.parse_keywords(", ;; "), [])
+
+    def test_safe_label_name(self):
+        import bot
+        self.assertEqual(bot._safe_label_name("IP:PORT"), "IP_PORT")
+        self.assertEqual(bot._safe_label_name('"@gmail.com"'), "gmail.com")
+        self.assertEqual(bot._safe_label_name("API Keys"), "API_Keys")
+
+
+class EmojiShadowRegressionTests(unittest.TestCase):
+    """Regression: a function must not call the premium-emoji helper e() while
+    binding `except ... as e` — Python then treats e as local everywhere in the
+    function and raises UnboundLocalError (batch /batch crash, 2026-12)."""
+
+    def test_no_shadowed_emoji_helper_in_bot(self):
+        import ast
+        bot_path = os.path.join(os.path.dirname(HERE), "bot.py")
+        with open(bot_path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        bad = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                calls_e = any(
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "e"
+                    for sub in ast.walk(node)
+                )
+                binds_e = any(
+                    isinstance(sub, ast.ExceptHandler) and sub.name == "e"
+                    for sub in ast.walk(node)
+                )
+                if calls_e and binds_e:
+                    bad.append(node.name)
+        self.assertEqual(bad, [], f"functions shadow e(): {bad}")
 
 
 if __name__ == "__main__":

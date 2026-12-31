@@ -644,3 +644,290 @@ def extract_coupons(lines) -> list:
                     seen.add(m)
                     found.append(m)
     return found
+
+
+# ── Special extractors: IP:PORT (+ SSH creds) and API keys / tokens ──────────
+
+_IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_IPV4 = rf"(?<![\w.])(?:{_IPV4_OCTET}\.){{3}}{_IPV4_OCTET}(?![\w.])"
+_IP_TOKEN = rf"(?:{_IPV4}|\[[0-9A-Fa-f:]{{2,39}}\])"
+
+# scheme://user:pass@ip:port   or   user:pass@ip:port
+_CRED_IPPORT_RE = re.compile(
+    rf"(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://)?"
+    rf"(?P<user>[^\s:@/\\]+):(?P<pw>[^\s@/\\]+)@"
+    rf"(?P<ip>{_IP_TOKEN}):(?P<port>\d{{1,5}})(?!\d)"
+)
+# ip:port:user:pass
+_IPPORT_CRED_RE = re.compile(
+    rf"(?P<ip>{_IP_TOKEN}):(?P<port>\d{{1,5}}):(?P<user>[^\s:]+):(?P<pw>[^\s]+)"
+)
+# bare ip:port
+_IPPORT_BARE_RE = re.compile(
+    rf"(?P<ip>{_IP_TOKEN}):(?P<port>\d{{1,5}})(?!\d)"
+)
+
+
+def _port_ok(port: str) -> bool:
+    try:
+        n = int(port)
+    except (TypeError, ValueError):
+        return False
+    return 1 <= n <= 65535
+
+
+def _spans_overlap(a: tuple, b: tuple) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _norm_port_filter(port_filter) -> set | None:
+    if port_filter is None:
+        return None
+    if isinstance(port_filter, int):
+        return {port_filter}
+    return {int(p) for p in port_filter}
+
+
+def extract_ip_ports(lines, port_filter=None, progress=None) -> tuple:
+    """Extract IP:PORT endpoints (plus credentials when present).
+
+    Recognised forms:
+      - scheme://user:pass@ip:port  →  scheme://user:pass@ip:port
+      - user:pass@ip:port           →  user:pass@ip:port
+      - ip:port:user:pass           →  user:pass@ip:port
+      - ip:port                     →  ip:port
+    """
+    pf = _norm_port_filter(port_filter)
+    results, seen = [], set()
+    total = len(lines) if lines is not None else 0
+    last_pct = -1
+
+    def add(out: str):
+        k = out.lower()
+        if k not in seen:
+            seen.add(k)
+            results.append(out)
+
+    for i, raw in enumerate(lines or [], 1):
+        line = (raw or "").strip()
+        if line:
+            enriched_spans = []
+            # 1) credentialed endpoint: scheme://user:pass@ip:port / user:pass@ip:port
+            for m in _CRED_IPPORT_RE.finditer(line):
+                port = m.group("port")
+                if not _port_ok(port) or (pf is not None and int(port) not in pf):
+                    continue
+                enriched_spans.append(m.span())
+                host = f"{m.group('ip')}:{port}"
+                scheme = m.group("scheme")
+                cred = f"{m.group('user')}:{m.group('pw')}@{host}"
+                add(f"{scheme}://{cred}" if scheme else cred)
+
+            # 2) ip:port:user:pass
+            for m in _IPPORT_CRED_RE.finditer(line):
+                if any(_spans_overlap(m.span(), sp) for sp in enriched_spans):
+                    continue
+                port = m.group("port")
+                if not _port_ok(port) or (pf is not None and int(port) not in pf):
+                    continue
+                enriched_spans.append(m.span())
+                add(f"{m.group('user')}:{m.group('pw')}@{m.group('ip')}:{port}")
+
+            # 3) bare ip:port (skip parts already covered by credentialed matches)
+            for m in _IPPORT_BARE_RE.finditer(line):
+                if any(_spans_overlap(m.span(), sp) for sp in enriched_spans):
+                    continue
+                port = m.group("port")
+                if not _port_ok(port) or (pf is not None and int(port) not in pf):
+                    continue
+                add(f"{m.group('ip')}:{port}")
+
+        if progress and total:
+            pct = int(100 * i / total)
+            if pct != last_pct and (pct % 2 == 0 or i == total):
+                last_pct = pct
+                try:
+                    progress(i, total, len(results))
+                except Exception:
+                    pass
+
+    label = "IP:22" if pf == {22} else "IP:PORT"
+    return results, label
+
+
+def extract_ip_ports_from_file(fpath: str, port_filter=None) -> tuple:
+    """Stream-extract IP:PORT endpoints from a file path."""
+    results, seen = [], set()
+    batch: list = []
+    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            batch.append(raw.rstrip("\r\n"))
+            if len(batch) >= 50_000:
+                for item in extract_ip_ports(batch, port_filter=port_filter)[0]:
+                    k = item.lower()
+                    if k not in seen:
+                        seen.add(k)
+                        results.append(item)
+                batch = []
+    if batch:
+        for item in extract_ip_ports(batch, port_filter=port_filter)[0]:
+            k = item.lower()
+            if k not in seen:
+                seen.add(k)
+                results.append(item)
+    label = "IP:22" if _norm_port_filter(port_filter) == {22} else "IP:PORT"
+    return results, label
+
+
+# Known API key / token shapes (high confidence, low false positives)
+_API_KEY_PATTERNS = (
+    ("anthropic", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b")),
+    ("openai", re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}\b")),
+    ("aws", re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b")),
+    ("github", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("google", re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b")),
+    ("telegram", re.compile(r"\b\d{6,12}:[A-Za-z0-9_\-]{30,}\b")),
+    ("stripe", re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b")),
+    ("slack", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+    ("sendgrid", re.compile(r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b")),
+    ("twilio", re.compile(r"\bSK[0-9a-fA-F]{32}\b")),
+    ("digitalocean", re.compile(r"\bdop_v1_[a-f0-9]{64}\b")),
+    ("gitlab", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}\b")),
+    ("discord", re.compile(r"\b(?:mfa\.[\w\-]{80,}|[MN][A-Za-z\d]{23,25}\.[\w\-]{6}\.[\w\-]{27,})\b")),
+    ("mailgun", re.compile(r"\bkey-[0-9a-zA-Z]{32}\b")),
+    ("square", re.compile(r"\bsq0(?:atp|csp)-[0-9A-Za-z_\-]{20,}\b")),
+)
+
+_BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._\-+/=]{16,})", re.I)
+
+_GENERIC_SECRET_RE = re.compile(
+    r"""(?ix)
+    \b(api[_-]?key|apikey|api[_-]?secret|access[_-]?key|access[_-]?token|
+       auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|
+       bearer[_-]?token|refresh[_-]?token)\b
+    ["']?\s*[:=]\s*["']?
+    ([A-Za-z0-9_\-\.\+/=%]{12,})
+    """
+)
+
+_PLACEHOLDER_HINTS = (
+    "example", "your_", "your-", "changeme", "placeholder", "xxxx",
+    "dummy", "sample", "insert_", "<", ">", "****",
+)
+
+
+def _looks_placeholder_secret(value: str) -> bool:
+    low = value.lower()
+    if any(h in low for h in _PLACEHOLDER_HINTS):
+        return True
+    if len(low) >= 12 and len(set(low)) <= 2:
+        return True
+    return False
+
+
+def extract_api_keys(lines, progress=None) -> tuple:
+    """Extract API keys / tokens (known provider shapes + generic key=value)."""
+    results, seen = [], set()
+    total = len(lines) if lines is not None else 0
+    last_pct = -1
+
+    def add(value: str):
+        value = (value or "").strip().strip("'\"")
+        if not value or _looks_placeholder_secret(value):
+            return
+        k = value.lower()
+        if k not in seen:
+            seen.add(k)
+            results.append(value)
+
+    for i, raw in enumerate(lines or [], 1):
+        line = (raw or "").strip()
+        if line:
+            known_vals = set()
+            for _name, rx in _API_KEY_PATTERNS:
+                for m in rx.finditer(line):
+                    val = m.group(0).strip()
+                    known_vals.add(val.lower())
+                    add(val)
+            for m in _BEARER_RE.finditer(line):
+                add(m.group(1))
+            for m in _GENERIC_SECRET_RE.finditer(line):
+                name, val = m.group(1), m.group(2)
+                if val.lower() in known_vals:
+                    continue
+                add(f"{name}={val}")
+
+        if progress and total:
+            pct = int(100 * i / total)
+            if pct != last_pct and (pct % 2 == 0 or i == total):
+                last_pct = pct
+                try:
+                    progress(i, total, len(results))
+                except Exception:
+                    pass
+
+    return results, "API Keys"
+
+
+def extract_api_keys_from_file(fpath: str) -> tuple:
+    """Stream-extract API keys / tokens from a file path."""
+    results, seen = [], set()
+    batch: list = []
+    with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            batch.append(raw.rstrip("\r\n"))
+            if len(batch) >= 50_000:
+                for item in extract_api_keys(batch)[0]:
+                    k = item.lower()
+                    if k not in seen:
+                        seen.add(k)
+                        results.append(item)
+                batch = []
+    if batch:
+        for item in extract_api_keys(batch)[0]:
+            k = item.lower()
+            if k not in seen:
+                seen.add(k)
+                results.append(item)
+    return results, "API Keys"
+
+
+# Keyword aliases that trigger a special extractor instead of a text filter
+_SPECIAL_KEYWORDS = {
+    "ip": "ip", "ips": "ip", "ip:port": "ip", "ip_port": "ip",
+    "ipport": "ip", "ip-port": "ip", "ip ports": "ip", "ip_ports": "ip",
+    "ssh": "ssh", "ssh:22": "ssh", "ssh22": "ssh", "ip:22": "ssh",
+    "port22": "ssh", "port:22": "ssh", "port 22": "ssh",
+    "api": "api", "apis": "api", "apikey": "api", "apikeys": "api",
+    "api_key": "api", "api_keys": "api", "api-key": "api", "api-keys": "api",
+    "api keys": "api", "tokens": "api",
+}
+
+
+def special_kind(keyword: str) -> str | None:
+    """Return 'ip' | 'ssh' | 'api' if the keyword is a built-in special extract."""
+    return _SPECIAL_KEYWORDS.get((keyword or "").strip().lower())
+
+
+def extract_special(lines, kind: str, progress=None) -> tuple:
+    """Run a special extractor ('ip', 'ssh' or 'api') over in-memory lines."""
+    k = special_kind(kind) or (kind if kind in ("ip", "ssh", "api") else None)
+    if k == "api":
+        return extract_api_keys(lines, progress=progress)
+    if k == "ssh":
+        return extract_ip_ports(lines, port_filter={22}, progress=progress)
+    if k == "ip":
+        return extract_ip_ports(lines, progress=progress)
+    return [], "nothing"
+
+
+def extract_special_from_file(fpath: str, kind: str) -> tuple:
+    """Run a special extractor ('ip', 'ssh' or 'api') streaming from a file."""
+    k = special_kind(kind) or (kind if kind in ("ip", "ssh", "api") else None)
+    if k == "api":
+        return extract_api_keys_from_file(fpath)
+    if k == "ssh":
+        return extract_ip_ports_from_file(fpath, port_filter={22})
+    if k == "ip":
+        return extract_ip_ports_from_file(fpath)
+    return [], "nothing"

@@ -65,7 +65,9 @@ from telegram.ext import (
 from combo    import (extract as combo_extract, extract_all as combo_extract_all,
                       extract_combos_formatted, extract_coupons,
                       extract_from_file as combo_extract_file,
-                      extract_all_from_file as combo_extract_all_file, get_stats)
+                      extract_all_from_file as combo_extract_all_file, get_stats,
+                      special_kind, extract_special,
+                      extract_special_from_file)
 import archiver
 from archiver import extract as arc_extract, read_txt_lines, is_archive
 import ulp_store
@@ -140,9 +142,13 @@ def _kb_password(batch_info: dict = None):
 
 
 def _kb_domains(top_domains: list, batch_info: dict = None) -> InlineKeyboardMarkup:
-    """Extract All + Sniper | Done (+ Next file when batching)."""
+    """Extract All | IP:Port + API keys | Sniper + Done (+ Next file)."""
     rows = [
         [InlineKeyboardButton("📥  Extract all combos", callback_data="extract_all")],
+        [
+            InlineKeyboardButton("🌐  IP:Port",  callback_data="extract_ip"),
+            InlineKeyboardButton("🔑  API keys", callback_data="extract_api"),
+        ],
         [
             InlineKeyboardButton("🎯  Smart Sniper", callback_data="snipe:menu"),
             InlineKeyboardButton("✅  Done",         callback_data="done"),
@@ -391,6 +397,31 @@ def _mode(ctx: ContextTypes.DEFAULT_TYPE) -> str:
     return ctx.user_data.get("combo_mode", "combo")
 
 
+_KEYWORD_SPLIT_RE = re.compile(r"[,;|\n\r\t]+|،|؛")
+
+
+def parse_keywords(text: str) -> list[str]:
+    """Split user input into keywords: comma / semicolon / pipe / newline.
+    Supports Arabic comma ، and semicolon ؛. Dedupe case-insensitively."""
+    out, seen = [], set()
+    for part in _KEYWORD_SPLIT_RE.split(text or ""):
+        kw = part.strip()
+        if not kw:
+            continue
+        low = kw.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(kw)
+    return out
+
+
+def _safe_label_name(label: str) -> str:
+    """Turn a result label (e.g. '@gmail.com' or 'IP:PORT') into a safe filename stem."""
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", (label or "").strip('"@'))
+    return stem.strip("_.")[:40] or "results"
+
+
 def _filter_mode_results(results: list, mode: str) -> list:
     """Post-filter by combo mode using extract_combos_formatted rules."""
     mode = (mode or "combo").lower()
@@ -496,6 +527,7 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
     """Run combo extract with live progress board (lines / hits / ETA / keyword)."""
     import time as _time
     total = len(lines) if lines else 0
+    kind = special_kind(keyword)
     status = await reply_html(
         msg,
         _extract_board(0, 0, total, 0, 0.0, 0, keyword, _mode(ctx)),
@@ -509,14 +541,19 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
 
     # run in thread; poll state and edit message
     loop = asyncio.get_event_loop()
-    fut = loop.run_in_executor(
-        None,
-        lambda: (
-            combo_extract_all(lines, full_ln, progress)
-            if not keyword or keyword.lower() in ("all", "*")
-            else combo_extract(lines, keyword, full_ln, progress)
-        ),
-    )
+    if kind:
+        # Built-in special extractor: ip / ssh / api (already formatted)
+        fut = loop.run_in_executor(
+            None, lambda: extract_special(lines, kind, progress))
+    else:
+        fut = loop.run_in_executor(
+            None,
+            lambda: (
+                combo_extract_all(lines, full_ln, progress)
+                if not keyword or keyword.lower() in ("all", "*")
+                else combo_extract(lines, keyword, full_ln, progress)
+            ),
+        )
     while not fut.done():
         await asyncio.sleep(0.8)
         now = _time.time()
@@ -538,7 +575,8 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
         except Exception:
             pass
     results, label = await fut
-    results = _filter_mode_results(results, _mode(ctx))
+    if not kind:
+        results = _filter_mode_results(results, _mode(ctx))
     elapsed = _time.time() - state["t0"]
     hits = len(results)
     try:
@@ -575,20 +613,21 @@ async def _send_results(
             f"{e('idea')} <i>Try another keyword, or pick a format in /combo_mode.</i>")
         return
 
+    unit = "results" if label in ("IP:PORT", "IP:22", "API Keys") else "combos"
     await reply_html(msg,
         f"{e('ok')} <b>RESULTS READY</b>\n"
         f"{DIV}\n"
         f"🔑 <b>Keyword</b>  <code>{esc(label)}</code>\n"
-        f"{e('box')} <b>Combos</b>  <b>{count:,}</b>\n"
+        f"{e('box')} <b>{'Results' if unit == 'results' else 'Combos'}</b>  <b>{count:,}</b>\n"
         f"{e('note')} <b>Source</b>  <code>{esc(source_name)}</code>")
 
-    safe    = label.strip('"@').replace(".", "_")[:30]
-    outname = f"{source_name.rsplit('.', 1)[0]}_{safe}.txt"
+    safe    = _safe_label_name(label)
+    outname = f"{_safe_label_name(source_name.rsplit('.', 1)[0])}_{safe}.txt"
     await ctx.bot.send_document(
         chat_id  = msg.chat.id,
         document = io.BytesIO("\n".join(results).encode()),
         filename = outname,
-        caption  = f"🗂 {label} • {count:,} combos",
+        caption  = f"🗂 {label} • {count:,} {unit}",
     )
 
 
@@ -870,6 +909,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"{e('key')} <b>GET</b>\n"
             f"  <code>user:pass</code> · <code>mail:pass</code> · <code>phone:pass</code> · <code>id:pass</code>\n"
             f"  <code>url:user:pass</code> — full lines\n"
+            f"{e('search')} <b>KEYWORDS</b>  ·  comma = several — <code>netflix, spotify</code>\n"
+            f"{e('settings')} <b>SPECIAL</b>  ·  <code>ip</code> · <code>ssh</code> · <code>api</code>\n"
             f"{DIV}\n"
             f"{e('free')} <b>Free tier</b>  ·  {left}/{FREE_DAILY_LIMIT} uses left today\n"
             f"{e('diamond')} <b>VIP</b>  ·  unlimited + priority + batch",
@@ -884,6 +925,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"{e('crown')} <b>VIP</b>  ·  {plan_txt} — unlimited access\n\n"
         f"{e('box')} <b>SEND</b>  ·  <code>.txt</code> · <code>.zip</code> · <code>.rar</code> · <code>.7z</code> · link\n"
         f"{e('settings')} <b>FORMATS</b>  ·  /combo_mode\n"
+        f"{e('search')} <b>KEYWORDS</b>  ·  comma = several — <code>netflix, spotify</code>\n"
+        f"{e('target')} <b>SPECIAL</b>  ·  <code>ip</code> · <code>ssh</code> · <code>api</code>\n"
         f"{DIV}\n"
         f"{e('doc')} <b>Quick commands</b>\n"
         f"  /batch — several links at once\n"
@@ -912,6 +955,11 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         f"{e('settings')} <b>Output formats</b>  ·  /combo_mode\n"
         f"  <code>mail:pass</code> · <code>user:pass</code> · <code>phone:pass</code> · <code>id:pass</code>\n"
         f"  <code>url:user:pass</code> (full line) · ALL\n\n"
+        f"{e('search')} <b>Keywords &amp; special extractors</b>\n"
+        f"  multi-keyword: <code>netflix, spotify, gmail.com</code>\n"
+        f"  <code>ip</code> — every <code>IP:port</code> (+ credentials)\n"
+        f"  <code>ssh</code> — <code>IP:22</code> only (+ credentials)\n"
+        f"  <code>api</code> — API keys &amp; tokens\n\n"
         f"{e('bolt')} <b>Fast downloads</b>\n"
         f"  /login — link your Telegram account\n"
         f"  /connect — paste an existing session string\n"
@@ -2242,9 +2290,10 @@ async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data["batchfiles_mode"] = True
     await reply_html(update.message, card("check", "FILES READY", (
         f"{e('box')} <b>{len(queue)} file(s)</b>  ·  <code>{total_mb:.0f} MB</code>\n\n"
-        f"{e('search')} <b>Which keyword should I extract from all files?</b>\n"
-        f"<i>Type it now — e.g.</i>\n\n"
-        f"<code>netflix</code> · <code>gmail.com</code> · <code>netflix, spotify</code>")))
+        f"{e('search')} <b>Which keywords should I extract from all files?</b>\n"
+        f"{e('idea')} <i>One or more, comma-separated:</i>\n"
+        f"<code>netflix, spotify, gmail.com</code>\n"
+        f"{e('settings')} <i>Special:</i> <code>ip</code> · <code>ssh</code> · <code>api</code>")))
 
 
 async def cmd_batch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2283,9 +2332,10 @@ async def cmd_batch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _set_state(ctx, S.WAIT_KEYWORD)
     await reply_html(update.message, card("list", "LINKS QUEUED", (
         f"{e('link')} <b>{len(urls)} links</b> ready to download\n\n"
-        f"{e('search')} <b>Which keyword should I extract?</b>\n"
-        f"<i>Type it now — each file is downloaded and extracted automatically:</i>\n\n"
-        f"<code>netflix</code> · <code>gmail.com</code> · <code>netflix, spotify</code>")))
+        f"{e('search')} <b>Which keywords should I extract?</b>\n"
+        f"{e('idea')} <i>One or more, comma-separated — each file is downloaded &amp; extracted automatically:</i>\n\n"
+        f"<code>netflix, spotify, gmail.com</code>\n"
+        f"{e('settings')} <i>Special:</i> <code>ip</code> · <code>ssh</code> · <code>api</code>")))
 
 
 # ── File / Link received ──────────────────────────────────────────────────────
@@ -2367,7 +2417,8 @@ async def _show_domain_menu(msg, ctx: ContextTypes.DEFAULT_TYPE,
         f"{e('search')} <b>Format</b>  <code>{esc(s['format'])}</code>\n"
         + (f"{e('note')} <b>Size</b>    <code>{size_str}</code>\n" if size_str else "")
         + f"{DIV}\n"
-        f"{e('idea')} <i>Type a keyword — e.g.</i> <code>netflix</code> · <code>gmail.com</code>"
+        f"{e('idea')} <i>Type keywords (comma = several) — e.g.</i> <code>netflix, spotify</code>\n"
+        f"{e('settings')} <i>Special:</i> <code>ip</code> · <code>ssh</code> · <code>api</code> — or tap a button"
     )
 
     kb = _kb_domains(top, batch_info=batch_info)
@@ -2646,13 +2697,14 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ctx.user_data["pending_tg_fwd_chat_id"] = None
             ctx.user_data["pending_tg_fwd_msg_id"]  = None
         _set_state(ctx, S.WAIT_KEYWORD)
-        await update.message.reply_markdown(
-            f"📦 *{name}*\n"
-            f"📏 Size: `{file_size/1_048_576:.0f} MB`   💾 Free: `{_disk_free()}`\n\n"
-            "🌐 *Which domain or keyword do you want to extract?*\n"
-            "_Type now — I'll download and extract in one step:_\n\n"
-            "`netflix` · `gmail.com` · `netflix, spotify`"
-        )
+        await reply_html(update.message, card("box", esc(name), (
+            f"{e('chart')} <b>Size</b>  <code>{file_size/1_048_576:.0f} MB</code>"
+            f"  ·  {e('note')} <b>Free</b>  <code>{_disk_free()}</code>\n\n"
+            f"{e('search')} <b>Which keywords should I extract?</b>\n"
+            f"{e('idea')} <i>One or more, comma-separated:</i>\n"
+            f"<code>netflix, spotify, gmail.com</code>\n"
+            f"{e('settings')} <i>Special:</i> <code>ip</code> · <code>ssh</code> · <code>api</code>\n"
+            f"{e('hourglass')} <i>I'll download and extract in one step.</i>")))
         return
     else:
         # Small file — standard Bot API
@@ -2660,8 +2712,8 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         try:
             tg = await doc.get_file()
             await tg.download_to_drive(fpath)
-        except Exception as e:
-            await update.message.reply_text(f"❌ Could not download file from Telegram: {e}")
+        except Exception as exc:
+            await update.message.reply_text(f"❌ Could not download file from Telegram: {exc}")
             _reset(ctx)
             return
 
@@ -2890,12 +2942,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             _reset(ctx)
             ctx.user_data["batch_urls_pending"] = urls
             _set_state(ctx, S.WAIT_KEYWORD)
-            await update.message.reply_markdown(
-                f"📋 *{len(urls)} links queued.*\n\n"
-                "🌐 *Which domain or keyword do you want to extract from all files?*\n"
-                "_Type it now — I'll download and extract each file automatically:_\n\n"
-                "`netflix` · `gmail.com` · `netflix, spotify`"
-            )
+            await reply_html(update.message, card("list", "LINKS QUEUED", (
+                f"{e('link')} <b>{len(urls)} links</b> ready to download\n\n"
+                f"{e('search')} <b>Which keywords should I extract from all files?</b>\n"
+                f"{e('idea')} <i>One or more, comma-separated:</i>\n\n"
+                f"<code>netflix, spotify, gmail.com</code>\n"
+                f"{e('settings')} <i>Special:</i> <code>ip</code> · <code>ssh</code> · <code>api</code>")))
             return
 
     # "resume" text command — resume a pending interrupted download for this user
@@ -3047,12 +3099,12 @@ async def _handle_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str)
     # Non-archive (TXT / unknown) — ask for keywords BEFORE downloading
     ctx.user_data["pending_url"] = url
     _set_state(ctx, S.WAIT_KEYWORD)
-    await update.message.reply_markdown(
-        "🔗 Link received.\n\n"
-        "🌐 *Which domain or keyword do you want to extract?*\n"
-        "_Type it now — I'll download and extract in one step:_\n\n"
-        "`netflix` · `gmail.com` · `netflix, spotify, amazon`"
-    )
+    await reply_html(update.message, card("link", "LINK RECEIVED", (
+        f"{e('search')} <b>Which keywords should I extract?</b>\n"
+        f"{e('idea')} <i>One or more, comma-separated:</i>\n"
+        f"<code>netflix, spotify, gmail.com</code>\n"
+        f"{e('settings')} <i>Special:</i> <code>ip</code> · <code>ssh</code> · <code>api</code>\n"
+        f"{e('hourglass')} <i>I'll download and extract in one step.</i>")))
 
 
 async def _download_and_show_batch_file(msg, ctx: ContextTypes.DEFAULT_TYPE, url: str):
@@ -3234,6 +3286,27 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         await ctx.bot.send_chat_action(q.message.chat.id, ChatAction.TYPING)
         await _extract_with_progress(q.message, ctx, lines, "ALL", full_ln, fname)
+        batch_info = None
+        if ctx.user_data.get("batch_queue") is not None:
+            batch_info = {
+                "current": ctx.user_data.get("batch_current", 1),
+                "total":   ctx.user_data.get("batch_total",   1),
+            }
+        await _show_domain_menu(q.message, ctx, lines, fname, batch_info=batch_info)
+        return
+
+    # ── special extractors: IP:Port / API keys ────────────────────────────
+    if data in ("extract_ip", "extract_api"):
+        lines   = ctx.user_data.get("lines", [])
+        fname   = ctx.user_data.get("file_name", "file.txt")
+        full_ln = _mode(ctx) in ("full", "ulp", "all")
+        if not lines:
+            await ctx.bot.send_message(q.message.chat.id,
+                                       "⚠️ File not loaded — send it again.")
+            return
+        await ctx.bot.send_chat_action(q.message.chat.id, ChatAction.TYPING)
+        kw = "ip" if data == "extract_ip" else "api"
+        await _extract_with_progress(q.message, ctx, lines, kw, full_ln, fname)
         batch_info = None
         if ctx.user_data.get("batch_queue") is not None:
             batch_info = {
@@ -3779,9 +3852,13 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     """Handle typed keyword(s) — extract combos then re-show domain menu."""
-    keywords = [k.strip() for k in text.replace("،", ",").split(",") if k.strip()]
+    keywords = parse_keywords(text)
     if not keywords:
-        await update.message.reply_text("⚠️ Please type at least one keyword.")
+        await reply_html(update.message,
+            f"{e('warn')} <b>Type at least one keyword.</b>\n"
+            f"{e('idea')} <i>Multiple keywords: comma-separated — e.g.</i> "
+            f"<code>netflix, spotify, gmail.com</code>\n"
+            f"{e('settings')} <i>Special:</i> <code>ip</code> · <code>ssh</code> · <code>api</code>")
         return
 
     msg     = update.effective_message
@@ -3904,8 +3981,8 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
                 pass
             _reset(ctx)
             return
-        except Exception as e:
-            await status_msg.edit_text(f"❌ Download failed: {e}")
+        except Exception as exc:
+            await status_msg.edit_text(f"❌ Download failed: {exc}")
             _reset(ctx)
             return
         finally:
@@ -3936,15 +4013,18 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
                 _reset(ctx)
                 return
             await ctx.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
-            results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
+            if special_kind(kw):
+                results, label = await asyncio.to_thread(extract_special_from_file, fpath, kw)
+            else:
+                results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
             await _send_results(msg, ctx, results, label, tg_name)
 
         _set_state(ctx, S.WAIT_KEYWORD)
-        await msg.reply_markdown(
-            "✅ Done! Type another keyword to extract more:\n"
-            "_e.g._ `spotify` · `amazon`\n\n"
-            "Or /cancel to finish."
-        )
+        await reply_html(msg,
+            f"{e('ok')} <b>Done.</b>  Type more keywords any time — "
+            f"comma-separated for several.\n"
+            f"{e('idea')} <i>e.g.</i> <code>spotify, amazon, ip, api</code>\n"
+            f"{e('info')} <i>/cancel to finish.</i>")
         return
 
     # ── Pre-download case: URL saved, not yet downloaded ───────────────────
@@ -3965,8 +4045,8 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
         try:
             with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
                 lines = [ln.rstrip("\r\n") for ln in fh if ln.strip()]
-        except Exception as e:
-            await msg.reply_text(f"❌ Could not read file: {e}")
+        except Exception as exc:
+            await msg.reply_text(f"❌ Could not read file: {exc}")
             _reset(ctx)
             return
         if not lines:
@@ -4013,11 +4093,14 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
                 _reset(ctx)
                 return
             await ctx.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
-            results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
+            if special_kind(kw):
+                results, label = await asyncio.to_thread(extract_special_from_file, fpath, kw)
+            else:
+                results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
             await _send_results(msg, ctx, results, label, fname)
         _set_state(ctx, S.WAIT_KEYWORD)
         await msg.reply_markdown(
-            "✅ Done! Type another keyword to extract more, or /cancel to finish."
+            "✅ Done! Type another keyword (or several, comma-separated), or /cancel to finish."
         )
         return
 
@@ -4039,9 +4122,9 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
         for kw in keywords:
             await ctx.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
             await _extract_with_progress(msg, ctx, lines, kw, full_ln, fname)
-    except Exception as e:
+    except Exception as exc:
         logger.exception("Processing error")
-        await msg.reply_text(f"❌ Error during processing: {e}")
+        await msg.reply_text(f"❌ Error during processing: {exc}")
     finally:
         try:
             await proc_msg.delete()
@@ -4072,9 +4155,11 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
     full_ln = _mode(ctx) in ("full", "ulp", "all")
     tmp     = _make_tmp(ctx)
 
-    await msg.reply_markdown(
-        f"⚙️ Processing `{total}` file(s) for: `{', '.join(keywords)}`\n"
-        "_Downloading & extracting — combined results sent at the end…_"
+    await reply_html(
+        msg,
+        card("settings", "BATCH FILES", (
+            f"{e('box')} <b>{total} file(s)</b>  ·  key <code>{esc(', '.join(keywords))}</code>\n"
+            f"{e('hourglass')} <i>Downloading &amp; extracting — combined results sent at the end…</i>"))
     )
 
     # keyword → {seen set for dedup, results list}
@@ -4155,8 +4240,8 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
             except Exception:
                 pass
             raise   # propagate up to the batch task wrapper
-        except Exception as e:
-            await status_msg.edit_text(f"❌ [{idx}/{total}] {fname} — download failed: {e}")
+        except Exception as exc:
+            await status_msg.edit_text(f"❌ [{idx}/{total}] {fname} — download failed: {exc}")
             continue
 
         # Let the user know extraction is starting
@@ -4171,7 +4256,10 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         kw_counts = []
         for kw in keywords:
             try:
-                results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
+                if special_kind(kw):
+                    results, label = await asyncio.to_thread(extract_special_from_file, fpath, kw)
+                else:
+                    results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
                 bucket = merged[kw]
                 bucket["label"] = label   # keep the formatted label (e.g. "@netflix.com")
                 added = 0
@@ -4182,8 +4270,8 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
                         bucket["results"].append(r)
                         added += 1
                 kw_counts.append(f"`{label}` +{added:,}")
-            except Exception as e:
-                kw_counts.append(f"`{kw}` ❌ {e}")
+            except Exception as exc:
+                kw_counts.append(f"`{kw}` ❌ {exc}")
 
         summary = " │ ".join(kw_counts) if kw_counts else "—"
         try:
@@ -4210,16 +4298,17 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         count   = len(results)
 
         if not results:
-            await msg.reply_text(f"❌ No combos found for {label} across all files.")
+            await msg.reply_text(f"❌ No results found for {label} across all files.")
             continue
 
-        safe    = label.strip('"@').replace(".", "_")[:40]
+        unit    = "results" if label in ("IP:PORT", "IP:22", "API Keys") else "combos"
+        safe    = _safe_label_name(label)
         outname = f"{safe}_combined.txt"
         await ctx.bot.send_document(
             chat_id  = msg.chat.id,
             document = io.BytesIO("\n".join(results).encode()),
             filename = outname,
-            caption  = f"🗂 {label} • {count:,} combos (merged {total} files)",
+            caption  = f"🗂 {label} • {count:,} {unit} (merged {total} files)",
         )
         any_sent = True
 
@@ -4307,9 +4396,9 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
             except Exception:
                 pass
             raise
-        except Exception as e:
+        except Exception as exc:
             try:
-                await status_msg.edit_text(f"❌ [{idx}/{total}] Download failed: {e}")
+                await status_msg.edit_text(f"❌ [{idx}/{total}] Download failed: {exc}")
             except Exception:
                 pass
             continue
@@ -4335,7 +4424,10 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         cancelled_during_extract = False
         for kw in keywords:
             try:
-                results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
+                if special_kind(kw):
+                    results, label = await asyncio.to_thread(extract_special_from_file, fpath, kw)
+                else:
+                    results, label = await asyncio.to_thread(combo_extract_file, fpath, kw, full_ln)
                 merged[kw]["label"] = label
                 added = 0
                 for r in results:
@@ -4348,8 +4440,8 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
             except asyncio.CancelledError:
                 cancelled_during_extract = True
                 break
-            except Exception as e:
-                kw_counts.append(f"`{kw}` ❌ {e}")
+            except Exception as exc:
+                kw_counts.append(f"`{kw}` ❌ {exc}")
 
         try:
             os.remove(fpath)
@@ -4384,16 +4476,17 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         count   = len(results)
 
         if not results:
-            await msg.reply_text(f"❌ No combos found for {label} across all {total} file(s).")
+            await msg.reply_text(f"❌ No results found for {label} across all {total} file(s).")
             continue
 
-        safe    = label.strip('"@').replace(".", "_")[:40]
+        unit    = "results" if label in ("IP:PORT", "IP:22", "API Keys") else "combos"
+        safe    = _safe_label_name(label)
         outname = f"{safe}_combined.txt"
         await ctx.bot.send_document(
             chat_id  = msg.chat.id,
             document = io.BytesIO("\n".join(results).encode()),
             filename = outname,
-            caption  = f"🗂 {label} • {count:,} combos (merged {total} files)",
+            caption  = f"🗂 {label} • {count:,} {unit} (merged {total} files)",
         )
 
     try:
