@@ -268,17 +268,21 @@ def _check_disk_space(needed_bytes: int) -> str | None:
 
 
 def _eta_str(seconds: float) -> str:
-    """Format seconds into human-readable ETA string."""
-    if seconds <= 0 or seconds > 86400:
+    """Format seconds into a compact human-readable ETA (45s, 3m 12s, 2h 05m, 3d 04h)."""
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
         return "—"
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    if h:
-        return f"{h}h {m}m"
-    if m:
-        return f"{m}m {s}s"
-    return f"{s}s"
+    if not (seconds > 0) or seconds == float("inf"):
+        return "—"
+    secs = int(seconds)
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m {secs % 60:02d}s"
+    if secs < 86400:
+        return f"{secs // 3600}h {(secs % 3600) // 60:02d}m"
+    return f"{secs // 86400}d {(secs % 86400) // 3600:02d}h"
 
 
 def _fmt_size(b: int) -> str:
@@ -504,19 +508,20 @@ async def _persist_session_ulps(ctx: ContextTypes.DEFAULT_TYPE, uid: int) -> int
 
 
 def _extract_board(pct: int, done: int, tot: int, hits: int,
-                   speed: float, eta_s: int, keyword: str, mode: str) -> str:
+                   speed: float, eta_s: float, keyword: str, mode: str) -> str:
     """Live extraction board — same visual language as every other card."""
     bar_n = min(20, max(0, int(20 * pct / 100)))
     bar   = "█" * bar_n + "░" * (20 - bar_n)
-    eta_m, eta_s = divmod(int(eta_s), 60)
+    spd   = f"{speed:,.0f} lines/s" if speed and speed > 0 else "…"
+    eta   = _eta_str(eta_s) if (speed and speed > 0 and eta_s and eta_s > 0) else "—"
     return (
         f"{e('search')} <b>EXTRACTING</b>\n"
         f"{DIV}\n"
         f"<code>[{bar}] {pct:>3}%</code>\n"
         f"{e('chart')} <b>Lines</b>  {done:,} / {tot:,}\n"
         f"{e('check')} <b>Hits</b>  {hits:,}\n"
-        f"{e('bolt')} <b>Speed</b>  {speed:,.0f} lines/s\n"
-        f"{e('timer')} <b>ETA</b>  {eta_m}m {eta_s:02d}s\n"
+        f"{e('bolt')} <b>Speed</b>  {spd}\n"
+        f"{e('timer')} <b>ETA</b>  {eta}\n"
         f"{e('key')} <b>Key</b>  <code>{esc(keyword or 'ALL')}</code>\n"
         f"{e('settings')} <b>Mode</b>  <code>{esc(mode)}</code>\n"
         f"{DIV}"
@@ -532,7 +537,7 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
         msg,
         _extract_board(0, 0, total, 0, 0.0, 0, keyword, _mode(ctx)),
     )
-    state = {"last": 0.0, "t0": _time.time()}
+    state = {"done": 0, "tot": total, "hits": 0, "last": 0.0}
 
     def progress(done, tot, hits):
         state["done"] = done
@@ -541,6 +546,7 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
 
     # run in thread; poll state and edit message
     loop = asyncio.get_event_loop()
+    t0 = _time.time()
     if kind:
         # Built-in special extractor: ip / ssh / api (already formatted)
         fut = loop.run_in_executor(
@@ -555,19 +561,24 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
             ),
         )
     while not fut.done():
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.6)
         now = _time.time()
-        if now - state["last"] < 0.7:
+        if now - state["last"] < 0.6:
             continue
         state["last"] = now
         done = state.get("done", 0)
         tot = state.get("tot", total) or total or 1
         hits = state.get("hits", 0)
-        elapsed = max(0.1, now - state["t0"])
-        speed = done / elapsed
-        left = max(0, tot - done)
-        eta = left / speed if speed > 0 else 0
-        pct = int(100 * done / tot) if tot else 0
+        elapsed = now - t0
+        # Only show speed/ETA once a real sample exists — a handful of lines
+        # in the first fraction of a second would otherwise produce an absurd
+        # multi-year ETA (e.g. "1223861m 53s").
+        if done >= min(1000, tot) and elapsed >= 0.3:
+            speed = done / elapsed
+            eta = max(0.0, (tot - done) / speed) if speed > 0 else 0.0
+        else:
+            speed, eta = 0.0, 0.0
+        pct = max(0, min(100, int(100 * done / tot))) if tot else 0
         text = _extract_board(pct, done, tot, hits, speed, eta,
                               keyword, _mode(ctx))
         try:
@@ -577,7 +588,7 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
     results, label = await fut
     if not kind:
         results = _filter_mode_results(results, _mode(ctx))
-    elapsed = _time.time() - state["t0"]
+    elapsed = _time.time() - t0
     hits = len(results)
     try:
         await edit_html(
@@ -2407,13 +2418,14 @@ async def _show_domain_menu(msg, ctx: ContextTypes.DEFAULT_TYPE,
         else 0
     )
     size_str = f"{fsize / 1_048_576:.0f} MB" if fsize else ""
+    approx   = "~" if s.get("sampled") else ""
 
     header = (
         f"{e('ok')} <b>{esc(file_name)}</b>{batch_label}\n"
         f"{DIV}\n"
         f"{e('chart')} <b>Lines</b>   {s['total']:,}\n"
-        f"{e('box')} <b>Combos</b>  {s['combos']:,}\n"
-        f"{e('diamond')} <b>Unique</b>  {s['unique']:,}\n"
+        f"{e('box')} <b>Combos</b>  {approx}{s['combos']:,}\n"
+        f"{e('diamond')} <b>Unique</b>  {approx}{s['unique']:,}\n"
         f"{e('search')} <b>Format</b>  <code>{esc(s['format'])}</code>\n"
         + (f"{e('note')} <b>Size</b>    <code>{size_str}</code>\n" if size_str else "")
         + f"{DIV}\n"

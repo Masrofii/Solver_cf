@@ -1559,6 +1559,170 @@ class SpecialExtractTests(unittest.TestCase):
         self.assertIsNone(combo.special_kind("api.example.com"))
         self.assertEqual(combo.extract_special(["1.2.3.4:22"], "ssh")[0], ["1.2.3.4:22"])
 
+    def test_ip_credential_forms_and_invalid_values(self):
+        import combo
+        lines = [
+            "proxy=admin:hunter2@9.9.9.9:2222",
+            "http://1.2.3.4:8080/path?x=1",
+            "01.2.3.4:80 1.2.3.4.5:80 1.2.3.4:0 [not:ipv6]:22",
+        ]
+        res, label = combo.extract_ip_ports(lines)
+        self.assertEqual(label, "IP:PORT")
+        self.assertEqual(res, [
+            "proxy=admin:hunter2@9.9.9.9:2222",
+            "1.2.3.4:8080",
+        ])
+
+    def test_api_keys_known_providers_and_generic_token(self):
+        import combo
+        # Built at runtime so the fake fixtures never look like real secrets
+        # to scanners / push protection.
+        gh_tok     = "ghp" + "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"
+        slack_tok  = "xox" + "b-123456789012-" + "abcdefghijklmnop"
+        stripe_tok = "sk_" + "live_" + "51Habcdefghijklmnopqrstuvwx"
+        lines = [
+            "token: abcdefghijklmnop1234",
+            "token: short",
+            "github " + gh_tok,
+            "slack " + slack_tok,
+            "stripe " + stripe_tok,
+            "anthropic sk-ant-abcdefghijklmnopqrstuvwxyz123456",
+            "api_key=your_api_key_here_123456",
+        ]
+        res, label = combo.extract_api_keys(lines)
+        self.assertEqual(label, "API Keys")
+        self.assertIn("token=abcdefghijklmnop1234", res)
+        self.assertNotIn("token=short", res)
+        self.assertIn(gh_tok, res)
+        self.assertIn(slack_tok, res)
+        self.assertIn(stripe_tok, res)
+        self.assertIn("sk-ant-abcdefghijklmnopqrstuvwxyz123456", res)
+        self.assertFalse(any("your_api_key" in r for r in res))
+
+    def test_progress_callback_fires_early_and_at_end(self):
+        import combo
+        calls = []
+        lines = ["https://site.com:user@mail.com:pass", "1.2.3.4:22"] * 2500
+        combo.extract_ip_ports(
+            lines, progress=lambda d, t, h: calls.append((d, t, h)))
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], 2000,
+                         "first tick must arrive early, not only at 2%")
+        self.assertEqual(calls[-1][0], 5000)
+        self.assertEqual(calls[-1][1], 5000)
+
+
+class StatsSamplingTests(unittest.TestCase):
+    """Huge dumps must not block the menu on O(N) exact stats."""
+
+    def test_get_stats_samples_huge_inputs(self):
+        import combo
+        orig = combo._STATS_SAMPLE
+        combo._STATS_SAMPLE = 1000
+        try:
+            lines = [f"https://site{i % 5}.com:user{i}@mail.com:pass{i}"
+                     for i in range(5000)]
+            big = combo.get_stats(lines)
+            small = combo.get_stats(lines[:50])
+        finally:
+            combo._STATS_SAMPLE = orig
+        self.assertEqual(big["total"], 5000)
+        self.assertTrue(big["sampled"])
+        self.assertEqual(big["combos"], 5000)
+        self.assertIn("site0.com", [d for d, _ in big["top_domains"]])
+        self.assertFalse(small["sampled"])
+        self.assertEqual(small["total"], 50)
+
+
+class ExtractBoardEtaTests(unittest.IsolatedAsyncioTestCase):
+    """Regression: extraction board showed 'ETA 1223861m 53s' after 1 of
+    12.8M lines (one-line speed sample + minutes-only formatting)."""
+
+    def test_eta_str_formats_hours_and_days(self):
+        import bot
+        self.assertEqual(bot._eta_str(45), "45s")
+        self.assertEqual(bot._eta_str(193), "3m 13s")
+        self.assertEqual(bot._eta_str(3661), "1h 01m")
+        self.assertEqual(bot._eta_str(90000), "1d 01h")
+        self.assertEqual(bot._eta_str(0), "—")
+        self.assertEqual(bot._eta_str(float("nan")), "—")
+
+    def test_initial_board_does_not_fake_speed_or_eta(self):
+        import re
+        import bot
+        text = bot._extract_board(0, 1, 12_814_631, 0, 0.0, 0, "ssh", "combo")
+        plain = re.sub(r"<[^>]+>", "", text)
+        self.assertIn("Speed  …", plain)
+        self.assertIn("ETA  —", plain)
+        self.assertNotIn("lines/s", plain)
+
+    async def test_slow_start_never_shows_bogus_eta(self):
+        import re
+        import types
+        import bot
+        total = 12_814_631
+        edits, sent = [], []
+
+        class FakeStatus:
+            async def edit_text(self, text, **kw):
+                edits.append(text)
+                return self
+
+        class FakeMsg:
+            chat = types.SimpleNamespace(id=42)
+            from_user = types.SimpleNamespace(id=42)
+
+            async def reply_text(self, text, **kw):
+                edits.append(text)
+                return FakeStatus()
+
+        class FakeBot:
+            async def send_document(self, **kw):
+                sent.append(kw)
+
+        ctx = types.SimpleNamespace(
+            user_data={"combo_mode": "combo"}, bot=FakeBot())
+
+        def fake_extract(lines, kw, progress=None):
+            progress(1, total, 0)          # first line, like the real ticker
+            time.sleep(0.7)
+            progress(2_000_000, total, 5)
+            time.sleep(0.7)
+            return ["1.2.3.4:22"], "IP:22"
+
+        orig_extract, orig_edit = bot.extract_special, bot.edit_html
+
+        async def cap_edit(message, text, **kw):
+            edits.append(text)
+            return message
+
+        bot.extract_special = fake_extract
+        bot.edit_html = cap_edit
+        try:
+            await bot._extract_with_progress(
+                FakeMsg(), ctx, ["x"], "ssh", False, "big.txt")
+        finally:
+            bot.extract_special = orig_extract
+            bot.edit_html = orig_edit
+
+        live = [t for t in edits if "EXTRACTING" in t]
+        self.assertGreaterEqual(len(live), 3)
+        # Initial board + first poll (1 line in): unknown speed/ETA, never years.
+        plain0 = re.sub(r"<[^>]+>", "", live[0])
+        self.assertIn("Speed  …", plain0)
+        self.assertIn("ETA  —", plain0)
+        for text in live:
+            plain = re.sub(r"<[^>]+>", "", text)
+            eta_line = plain.split("ETA", 1)[1].splitlines()[0].strip()
+            self.assertRegex(eta_line,
+                             r"^(—|\d+s|\d+m \d{2}s|\d+h \d{2}m|\d+d \d{2}h)$")
+            if "2,000,000" not in plain:
+                self.assertEqual(eta_line, "—",
+                                 f"ETA shown without a real sample: {eta_line}")
+        self.assertTrue(any("EXTRACTION COMPLETE" in e for e in edits))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["filename"], "big_IP_22.txt")
+
 
 class KeywordParsingTests(unittest.TestCase):
     """Multi-keyword input + safe output filenames."""

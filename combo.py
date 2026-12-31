@@ -12,7 +12,9 @@ Target matching logic:
 Output is always login:pass (ULP URLs stripped), deduped, no empties.
 """
 
+import ipaddress
 import re
+import time
 from urllib.parse import urlparse
 
 EMAIL_RE  = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.I)
@@ -208,6 +210,39 @@ def detect_format(lines) -> str:
 
 # ── main extraction ───────────────────────────────────────────────────────────
 
+class _ProgressTicker:
+    """Cheap cadence helper for extraction progress callbacks.
+
+    Reports early (first ~2,000 lines) and then roughly 400 times across the
+    input, throttled to <=10 reports/second, always reporting the final line.
+    The live board gets a meaningful speed/ETA within the first second instead
+    of a single-line sample (which produced absurd multi-year ETAs).
+    """
+    __slots__ = ("cb", "total", "step", "next_mark", "last_t")
+
+    def __init__(self, progress, total: int):
+        self.cb = progress if (progress and total) else None
+        self.total = total or 0
+        self.step = max(1, self.total // 400) if self.total else 1
+        self.next_mark = min(self.total, 2000) if self.cb else self.total + 1
+        self.last_t = 0.0
+
+    def report(self, done: int, hits: int) -> int:
+        """Invoke the callback if due; return the next due line number."""
+        if self.cb is None:
+            return self.total + 1
+        now = time.monotonic()
+        if done != self.total and now - self.last_t < 0.1:
+            return self.next_mark
+        self.last_t = now
+        self.next_mark = min(self.total, done + self.step)
+        try:
+            self.cb(done, self.total, hits)
+        except Exception:
+            pass
+        return self.next_mark
+
+
 def extract(lines: list, target: str, full_line: bool = False, progress=None) -> tuple:
     """
     Extract combos matching target.
@@ -230,17 +265,12 @@ def extract(lines: list, target: str, full_line: bool = False, progress=None) ->
 
     total = len(lines) if lines is not None else 0
     done = 0
-    last_pct = -1
+    tick = _ProgressTicker(progress, total)
+    next_mark = tick.next_mark
     for line in lines or []:
         done += 1
-        if progress and total:
-            pct = int(100 * done / total)
-            if pct != last_pct and (pct % 2 == 0 or done == total):
-                last_pct = pct
-                try:
-                    progress(done, total, len(results))
-                except Exception:
-                    pass
+        if done >= next_mark:
+            next_mark = tick.report(done, len(results))
         line = line.strip()
         if not line:
             continue
@@ -297,9 +327,12 @@ def extract_all(lines: list, full_line: bool = False, progress=None) -> tuple:
     seen: set = set()
     total = len(lines) if lines is not None else 0
     done = 0
-    last_pct = -1
+    tick = _ProgressTicker(progress, total)
+    next_mark = tick.next_mark
     for line in lines or []:
         done += 1
+        if done >= next_mark:
+            next_mark = tick.report(done, len(results))
         line = line.strip()
         if line:
             if full_line:
@@ -321,14 +354,6 @@ def extract_all(lines: list, full_line: bool = False, progress=None) -> tuple:
                     if key not in seen:
                         seen.add(key)
                         results.append(combo)
-        if progress and total:
-            pct = int(100 * done / total)
-            if pct != last_pct and (pct % 2 == 0 or done == total):
-                last_pct = pct
-                try:
-                    progress(done, total, len(results))
-                except Exception:
-                    pass
     return results, "All"
 
 
@@ -396,18 +421,33 @@ def extract_all_from_file(fpath: str, full_line: bool = False) -> tuple:
     return results, "All"
 
 
+_STATS_SAMPLE = 200_000
+
+
 def get_stats(lines: list) -> dict:
     non_empty = [l.strip() for l in lines if l.strip()]
     total     = len(non_empty)
-    unique    = len({l.lower() for l in non_empty})
-    fmt       = detect_format(non_empty)
-    combos    = sum(1 for l in non_empty if _to_combo(l) is not None)
+    # Huge dumps (10M+ lines): exact per-line stats took ~1 min and gigabytes
+    # of RAM for the unique-lowercase set. Sample evenly and scale estimates.
+    if total > _STATS_SAMPLE:
+        stride  = max(1, total // _STATS_SAMPLE)
+        sample  = non_empty[::stride]
+        scale   = total / len(sample)
+        sampled = True
+    else:
+        sample  = non_empty
+        scale   = 1.0
+        sampled = False
+
+    unique   = min(total, round(len({l.lower() for l in sample}) * scale))
+    fmt      = detect_format(sample)
+    combos   = min(total, round(sum(1 for l in sample if _to_combo(l) is not None) * scale))
 
     from collections import Counter
     url_dc:   Counter = Counter()
     email_dc: Counter = Counter()
 
-    for line in non_empty:
+    for line in sample:
         # URL / service domain
         ud = _url_domain(line)
         if ud:
@@ -437,6 +477,7 @@ def get_stats(lines: list) -> dict:
         "combos":      combos,
         "format":      fmt,
         "top_domains": top,
+        "sampled":     sampled,
     }
 
 
@@ -648,24 +689,24 @@ def extract_coupons(lines) -> list:
 
 # ── Special extractors: IP:PORT (+ SSH creds) and API keys / tokens ──────────
 
-_IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_IPV4 = rf"(?<![\w.])(?:{_IPV4_OCTET}\.){{3}}{_IPV4_OCTET}(?![\w.])"
-_IP_TOKEN = rf"(?:{_IPV4}|\[[0-9A-Fa-f:]{{2,39}}\])"
-
-# scheme://user:pass@ip:port   or   user:pass@ip:port
-_CRED_IPPORT_RE = re.compile(
-    rf"(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://)?"
-    rf"(?P<user>[^\s:@/\\]+):(?P<pw>[^\s@/\\]+)@"
-    rf"(?P<ip>{_IP_TOKEN}):(?P<port>\d{{1,5}})(?!\d)"
+# One simple regex per line finds candidate host:port pairs; credentials are
+# read from the surrounding text and octets/ports are validated in Python.
+# (A complex alternation of all forms took ~20 µs/line → ~4 min for 12.8M lines.)
+_IPPORT_FULL_RE = re.compile(
+    r"(?:(?<![\d.])(?P<v4>\d{1,3}(?:\.\d{1,3}){3})(?![\d.])"
+    r"|(?P<v6>\[[0-9A-Fa-f:]{2,39}\]))"
+    r":(?P<port>\d{1,5})(?!\d)"
 )
-# ip:port:user:pass
-_IPPORT_CRED_RE = re.compile(
-    rf"(?P<ip>{_IP_TOKEN}):(?P<port>\d{{1,5}}):(?P<user>[^\s:]+):(?P<pw>[^\s]+)"
+# Credentials before the host: [scheme://]user:pass@  (must end right at host)
+_CRED_BEFORE_RE = re.compile(
+    r"(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://)?"
+    r"(?P<user>[^\s:@/\\]+):(?P<pw>[^\s@/\\]+)@$"
 )
-# bare ip:port
-_IPPORT_BARE_RE = re.compile(
-    rf"(?P<ip>{_IP_TOKEN}):(?P<port>\d{{1,5}})(?!\d)"
-)
+# Credentials after host:port → :user:pass  (used with .match at m.end())
+_CRED_AFTER_RE = re.compile(r":([^\s:]+):([^\s]+)")
+# A host:port colon is always preceded by a digit (IPv4) or ']' (IPv6).
+# Cheap gate — skips ~all URL/credential lines before the heavier scan.
+_IPPORT_HINT_RE = re.compile(r"[\d\]]:")
 
 
 def _port_ok(port: str) -> bool:
@@ -676,8 +717,19 @@ def _port_ok(port: str) -> bool:
     return 1 <= n <= 65535
 
 
-def _spans_overlap(a: tuple, b: tuple) -> bool:
-    return a[0] < b[1] and b[0] < a[1]
+def _valid_v4(host: str) -> bool:
+    for part in host.split("."):
+        if (len(part) > 1 and part[0] == "0") or int(part) > 255:
+            return False
+    return True
+
+
+def _valid_v6_bracket(host: str) -> bool:
+    try:
+        ipaddress.IPv6Address(host[1:-1])
+        return True
+    except ValueError:
+        return False
 
 
 def _norm_port_filter(port_filter) -> set | None:
@@ -696,11 +748,13 @@ def extract_ip_ports(lines, port_filter=None, progress=None) -> tuple:
       - user:pass@ip:port           →  user:pass@ip:port
       - ip:port:user:pass           →  user:pass@ip:port
       - ip:port                     →  ip:port
+    IPv4 octets and ports are validated; IPv6 is supported in [brackets].
     """
     pf = _norm_port_filter(port_filter)
     results, seen = [], set()
     total = len(lines) if lines is not None else 0
-    last_pct = -1
+    tick = _ProgressTicker(progress, total)
+    next_mark = tick.next_mark
 
     def add(out: str):
         k = out.lower()
@@ -709,47 +763,36 @@ def extract_ip_ports(lines, port_filter=None, progress=None) -> tuple:
             results.append(out)
 
     for i, raw in enumerate(lines or [], 1):
+        if i >= next_mark:
+            next_mark = tick.report(i, len(results))
         line = (raw or "").strip()
-        if line:
-            enriched_spans = []
-            # 1) credentialed endpoint: scheme://user:pass@ip:port / user:pass@ip:port
-            for m in _CRED_IPPORT_RE.finditer(line):
-                port = m.group("port")
-                if not _port_ok(port) or (pf is not None and int(port) not in pf):
+        if not line or ":" not in line or not _IPPORT_HINT_RE.search(line):
+            continue
+        for m in _IPPORT_FULL_RE.finditer(line):
+            v4 = m.group("v4")
+            if v4 is not None:
+                if not _valid_v4(v4):
                     continue
-                enriched_spans.append(m.span())
-                host = f"{m.group('ip')}:{port}"
-                scheme = m.group("scheme")
-                cred = f"{m.group('user')}:{m.group('pw')}@{host}"
+                host = v4
+            else:
+                v6 = m.group("v6")
+                if not _valid_v6_bracket(v6):
+                    continue
+                host = v6
+            port = m.group("port")
+            if not _port_ok(port) or (pf is not None and int(port) not in pf):
+                continue
+            pre = _CRED_BEFORE_RE.search(line, 0, m.start())
+            if pre:
+                scheme = pre.group("scheme")
+                cred = f"{pre.group('user')}:{pre.group('pw')}@{host}:{port}"
                 add(f"{scheme}://{cred}" if scheme else cred)
-
-            # 2) ip:port:user:pass
-            for m in _IPPORT_CRED_RE.finditer(line):
-                if any(_spans_overlap(m.span(), sp) for sp in enriched_spans):
-                    continue
-                port = m.group("port")
-                if not _port_ok(port) or (pf is not None and int(port) not in pf):
-                    continue
-                enriched_spans.append(m.span())
-                add(f"{m.group('user')}:{m.group('pw')}@{m.group('ip')}:{port}")
-
-            # 3) bare ip:port (skip parts already covered by credentialed matches)
-            for m in _IPPORT_BARE_RE.finditer(line):
-                if any(_spans_overlap(m.span(), sp) for sp in enriched_spans):
-                    continue
-                port = m.group("port")
-                if not _port_ok(port) or (pf is not None and int(port) not in pf):
-                    continue
-                add(f"{m.group('ip')}:{port}")
-
-        if progress and total:
-            pct = int(100 * i / total)
-            if pct != last_pct and (pct % 2 == 0 or i == total):
-                last_pct = pct
-                try:
-                    progress(i, total, len(results))
-                except Exception:
-                    pass
+                continue
+            post = _CRED_AFTER_RE.match(line, m.end())
+            if post:
+                add(f"{post.group(1)}:{post.group(2)}@{host}:{port}")
+            else:
+                add(f"{host}:{port}")
 
     label = "IP:22" if pf == {22} else "IP:PORT"
     return results, label
@@ -779,23 +822,24 @@ def extract_ip_ports_from_file(fpath: str, port_filter=None) -> tuple:
     return results, label
 
 
-# Known API key / token shapes (high confidence, low false positives)
-_API_KEY_PATTERNS = (
-    ("anthropic", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b")),
-    ("openai", re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}\b")),
-    ("aws", re.compile(r"\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b")),
-    ("github", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
-    ("google", re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}\b")),
-    ("telegram", re.compile(r"\b\d{6,12}:[A-Za-z0-9_\-]{30,}\b")),
-    ("stripe", re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b")),
-    ("slack", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-    ("sendgrid", re.compile(r"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b")),
-    ("twilio", re.compile(r"\bSK[0-9a-fA-F]{32}\b")),
-    ("digitalocean", re.compile(r"\bdop_v1_[a-f0-9]{64}\b")),
-    ("gitlab", re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}\b")),
-    ("discord", re.compile(r"\b(?:mfa\.[\w\-]{80,}|[MN][A-Za-z\d]{23,25}\.[\w\-]{6}\.[\w\-]{27,})\b")),
-    ("mailgun", re.compile(r"\bkey-[0-9a-zA-Z]{32}\b")),
-    ("square", re.compile(r"\bsq0(?:atp|csp)-[0-9A-Za-z_\-]{20,}\b")),
+# Known API key / token shapes (high confidence, low false positives).
+# One combined scan per line — far faster than one regex per provider.
+_KNOWN_KEY_RE = re.compile(
+    r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b"                                        # anthropic
+    r"|\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}\b"                # openai
+    r"|\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}\b"         # aws
+    r"|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"    # github
+    r"|\bAIza[0-9A-Za-z_\-]{30,}\b"                                         # google
+    r"|\b\d{6,12}:[A-Za-z0-9_\-]{30,}\b"                                    # telegram
+    r"|\b(?:sk|pk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b"                     # stripe
+    r"|\bxox[baprs]-[0-9A-Za-z-]{10,}\b"                                    # slack
+    r"|\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b"                    # sendgrid
+    r"|\bSK[0-9a-fA-F]{32}\b"                                               # twilio
+    r"|\bdop_v1_[a-f0-9]{64}\b"                                             # digitalocean
+    r"|\bglpat-[A-Za-z0-9_\-]{20,}\b"                                       # gitlab
+    r"|\b(?:mfa\.[\w\-]{80,}|[MN][A-Za-z\d]{23,25}\.[\w\-]{6}\.[\w\-]{27,})\b"  # discord
+    r"|\bkey-[0-9a-zA-Z]{32}\b"                                             # mailgun
+    r"|\bsq0(?:atp|csp)-[0-9A-Za-z_\-]{20,}\b"                              # square
 )
 
 _BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._\-+/=]{16,})", re.I)
@@ -804,9 +848,9 @@ _GENERIC_SECRET_RE = re.compile(
     r"""(?ix)
     \b(api[_-]?key|apikey|api[_-]?secret|access[_-]?key|access[_-]?token|
        auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|
-       bearer[_-]?token|refresh[_-]?token)\b
+       bearer[_-]?token|refresh[_-]?token|token)\b
     ["']?\s*[:=]\s*["']?
-    ([A-Za-z0-9_\-\.\+/=%]{12,})
+    ([A-Za-z0-9_\-\.\+/=%]{8,})
     """
 )
 
@@ -829,7 +873,8 @@ def extract_api_keys(lines, progress=None) -> tuple:
     """Extract API keys / tokens (known provider shapes + generic key=value)."""
     results, seen = [], set()
     total = len(lines) if lines is not None else 0
-    last_pct = -1
+    tick = _ProgressTicker(progress, total)
+    next_mark = tick.next_mark
 
     def add(value: str):
         value = (value or "").strip().strip("'\"")
@@ -841,30 +886,28 @@ def extract_api_keys(lines, progress=None) -> tuple:
             results.append(value)
 
     for i, raw in enumerate(lines or [], 1):
+        if i >= next_mark:
+            next_mark = tick.report(i, len(results))
         line = (raw or "").strip()
-        if line:
-            known_vals = set()
-            for _name, rx in _API_KEY_PATTERNS:
-                for m in rx.finditer(line):
-                    val = m.group(0).strip()
-                    known_vals.add(val.lower())
-                    add(val)
+        if not line:
+            continue
+        known_vals = set()
+        for m in _KNOWN_KEY_RE.finditer(line):
+            val = m.group(0).strip()
+            known_vals.add(val.lower())
+            add(val)
+        low = line.lower()
+        if "bearer" in low:
             for m in _BEARER_RE.finditer(line):
                 add(m.group(1))
+        if (":" in line or "=" in line) and (
+                "key" in low or "token" in low or "secret" in low
+                or "private" in low or "bearer" in low):
             for m in _GENERIC_SECRET_RE.finditer(line):
                 name, val = m.group(1), m.group(2)
                 if val.lower() in known_vals:
                     continue
                 add(f"{name}={val}")
-
-        if progress and total:
-            pct = int(100 * i / total)
-            if pct != last_pct and (pct % 2 == 0 or i == total):
-                last_pct = pct
-                try:
-                    progress(i, total, len(results))
-                except Exception:
-                    pass
 
     return results, "API Keys"
 
