@@ -115,60 +115,86 @@ class S:
     ADM_ADDR      = "ADM_ADDR"         # admin panel: waiting for new crypto address
 
 
+# ── Design tokens: one visual language for every user-facing card ────────────
+DIV = "━━━━━━━━━━━━━━━━━━━━"          # 20-cell divider
+
+
+def card(icon: str, title: str, body: str) -> str:
+    """Standard card: premium-emoji header, divider, body."""
+    return f"{e(icon)} <b>{title}</b>\n{DIV}\n{body}"
+
+
 # ── Keyboards ──────────────────────────────────────────────────────────────────
 
 def _kb_password(batch_info: dict = None):
     rows = [[
-        InlineKeyboardButton("🔓 No Password",  callback_data="pass_none"),
-        InlineKeyboardButton("🔐 Has Password", callback_data="pass_yes"),
+        InlineKeyboardButton("🔓  No password",  callback_data="pass_none"),
+        InlineKeyboardButton("🔐  Has password", callback_data="pass_yes"),
     ]]
     if batch_info:
-        current = batch_info["current"]
-        total   = batch_info["total"]
-        rows.append([
-            InlineKeyboardButton(
-                f"⏭ Skip File ({current}/{total})",
-                callback_data="next_file",
-            )
-        ])
+        rows.append([InlineKeyboardButton(
+            f"⏭  Skip · file {batch_info['current']}/{batch_info['total']}",
+            callback_data="next_file",
+        )])
     return InlineKeyboardMarkup(rows)
 
 
 def _kb_domains(top_domains: list, batch_info: dict = None) -> InlineKeyboardMarkup:
-    """Build simple keyboard: Extract All + Done (+ Next File if batch)."""
+    """Extract All + Sniper | Done (+ Next file when batching)."""
     rows = [
-        [InlineKeyboardButton("📥 Extract All", callback_data="extract_all")],
-        [InlineKeyboardButton("🎯 Smart Sniper", callback_data="snipe:menu")],
-        [InlineKeyboardButton("✅ Done",         callback_data="done")],
+        [InlineKeyboardButton("📥  Extract all combos", callback_data="extract_all")],
+        [
+            InlineKeyboardButton("🎯  Smart Sniper", callback_data="snipe:menu"),
+            InlineKeyboardButton("✅  Done",         callback_data="done"),
+        ],
     ]
     if batch_info:
-        current = batch_info["current"]
-        total   = batch_info["total"]
-        rows.append([
-            InlineKeyboardButton(
-                f"➡️ Next File ({current}/{total})",
-                callback_data="next_file",
-            )
-        ])
+        rows.append([InlineKeyboardButton(
+            f"➡️  Next file · {batch_info['current']}/{batch_info['total']}",
+            callback_data="next_file",
+        )])
     return InlineKeyboardMarkup(rows)
 
 
 def _kb_combo_mode(current: str):
-    def mark(key):
-        return "✅ " if current == key else ""
+    def mark(key, label):
+        return f"✅  {label}" if current == key else label
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton(mark("combo", "🎯  Any login:pass"), callback_data="mode_combo")],
         [
-            InlineKeyboardButton(f"{mark('combo')}👤 user:pass", callback_data="mode_combo"),
-            InlineKeyboardButton(f"{mark('full')}🔗 url:user:pass", callback_data="mode_full"),
+            InlineKeyboardButton(mark("mail_pass", "📧  mail:pass"), callback_data="mode_mail_pass"),
+            InlineKeyboardButton(mark("user_pass", "👤  user:pass"), callback_data="mode_user_pass"),
         ],
         [
-            InlineKeyboardButton(f"{mark('id_pass')}🆔 id:pass", callback_data="mode_id_pass"),
-            InlineKeyboardButton(f"{mark('phone_pass')}📱 phone:pass", callback_data="mode_phone_pass"),
+            InlineKeyboardButton(mark("id_pass", "🆔  id:pass"), callback_data="mode_id_pass"),
+            InlineKeyboardButton(mark("phone_pass", "📱  phone:pass"), callback_data="mode_phone_pass"),
         ],
         [
-            InlineKeyboardButton(f"{mark('all')}🎯 ALL formats", callback_data="mode_all"),
+            InlineKeyboardButton(mark("full", "🔗  url:user:pass"), callback_data="mode_full"),
+            InlineKeyboardButton(mark("all", "🗂  ALL formats"), callback_data="mode_all"),
         ],
     ])
+
+
+_COMBO_MODE_DESC = {
+    "combo":      ("Any login:pass", "every valid login:password pair"),
+    "mail_pass":  ("mail:pass",      "email logins only"),
+    "user_pass":  ("user:pass",      "username logins only (no @)"),
+    "id_pass":    ("id:pass",        "numeric IDs only"),
+    "phone_pass": ("phone:pass",     "phone-number logins only"),
+    "full":       ("url:user:pass",  "full ULP lines, with the site URL"),
+    "all":        ("ALL formats",    "mail + user + phone + id, without the URL"),
+}
+
+
+def _combo_mode_text(current: str) -> str:
+    name, desc = _COMBO_MODE_DESC.get(current, _COMBO_MODE_DESC["combo"])
+    return card("settings", "OUTPUT FORMAT", (
+        f"<b>Current</b>  ·  <b>{name}</b>\n"
+        f"<i>{desc}</i>\n"
+        f"{DIV}\n"
+        f"{e('idea')} <i>Pick a format below — it applies to every extraction.</i>"
+    ))
 
 
 
@@ -302,23 +328,22 @@ def _progress_text(
     spd_str = _fmt_speed(speed) if speed >= 512 else "…"
 
     if total and speed > 0:
-        eta     = (total - done) / speed
-        eta_str = _eta_str(eta)
-        pct     = done * 100 // total
-        base = (f"⏳ {_bar(pct)}  {_fmt_size(done)} / {_fmt_size(total)}"
-                f"  •  {spd_str}  •  ETA {eta_str}")
+        pct  = done * 100 // total
+        eta_str = _eta_str((total - done) / speed)
+        base = (f"{_bar(pct)}  ·  {_fmt_size(done)} / {_fmt_size(total)}\n"
+                f"⚡ {spd_str}  ·  ETA {eta_str}")
     elif total:
         pct  = done * 100 // total
-        base = f"⏳ {_bar(pct)}  {_fmt_size(done)} / {_fmt_size(total)}"
+        base = f"{_bar(pct)}  ·  {_fmt_size(done)} / {_fmt_size(total)}"
     else:
         SNAKE = 4
-        W     = 12
+        W     = 14
         pos   = int(done / (50 * 1_048_576)) % (W + SNAKE)
         bar   = "".join("█" if pos <= i < pos + SNAKE else "░" for i in range(W))
-        base  = f"⏳ {bar}  {_fmt_size(done)}  •  {spd_str}"
+        base  = f"{bar}  ·  ⚡ {spd_str}  ·  {_fmt_size(done)}"
 
     if mode_label:
-        base += f"  [{mode_label}]"
+        base += f"  ·  {mode_label}"
 
     # ── Per-worker line (parallel downloads only) ──────────────────────────
     if worker_statuses:
@@ -357,7 +382,7 @@ def _progress_text(
                         parts.append(f"~{_fmt_speed(fastest)}/worker")
 
         if parts:
-            base += "\n" + "  •  ".join(parts)
+            base += "\n" + "  ·  ".join(parts)
 
     return base
 
@@ -447,20 +472,33 @@ async def _persist_session_ulps(ctx: ContextTypes.DEFAULT_TYPE, uid: int) -> int
     return n
 
 
+def _extract_board(pct: int, done: int, tot: int, hits: int,
+                   speed: float, eta_s: int, keyword: str, mode: str) -> str:
+    """Live extraction board — same visual language as every other card."""
+    bar_n = min(20, max(0, int(20 * pct / 100)))
+    bar   = "█" * bar_n + "░" * (20 - bar_n)
+    eta_m, eta_s = divmod(int(eta_s), 60)
+    return (
+        f"{e('search')} <b>EXTRACTING</b>\n"
+        f"{DIV}\n"
+        f"<code>[{bar}] {pct:>3}%</code>\n"
+        f"{e('chart')} <b>Lines</b>  {done:,} / {tot:,}\n"
+        f"{e('check')} <b>Hits</b>  {hits:,}\n"
+        f"{e('bolt')} <b>Speed</b>  {speed:,.0f} lines/s\n"
+        f"{e('timer')} <b>ETA</b>  {eta_m}m {eta_s:02d}s\n"
+        f"{e('key')} <b>Key</b>  <code>{esc(keyword or 'ALL')}</code>\n"
+        f"{e('settings')} <b>Mode</b>  <code>{esc(mode)}</code>\n"
+        f"{DIV}"
+    )
+
+
 async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source_name: str):
     """Run combo extract with live progress board (lines / hits / ETA / keyword)."""
     import time as _time
     total = len(lines) if lines else 0
-    status = await msg.reply_text(
-        f"🔍 Extracting…\n"
-        f"{'━' * 23}\n"
-        f"[░░░░░░░░░░░░░░░░░░░░] 0%\n"
-        f"📄 Lines  •• 0 / {total:,}\n"
-        f"✅ Hits   •• 0\n"
-        f"⚡ Speed  •• —\n"
-        f"⏳ ETA    •• —\n"
-        f"🔑 Key    •• {keyword or 'ALL'}\n"
-        f"{'━' * 23}"
+    status = await reply_html(
+        msg,
+        _extract_board(0, 0, total, 0, 0.0, 0, keyword, _mode(ctx)),
     )
     state = {"last": 0.0, "t0": _time.time()}
 
@@ -493,23 +531,10 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
         left = max(0, tot - done)
         eta = left / speed if speed > 0 else 0
         pct = int(100 * done / tot) if tot else 0
-        bar_n = min(20, int(20 * pct / 100))
-        bar = "█" * bar_n + "░" * (20 - bar_n)
-        eta_m, eta_s = divmod(int(eta), 60)
-        text = (
-            f"🔍 Extracting…\n"
-            f"{'━' * 23}\n"
-            f"[{bar}] {pct}%\n"
-            f"📄 Lines  •• {done:,} / {tot:,}\n"
-            f"✅ Hits   •• {hits:,}\n"
-            f"⚡ Speed  •• {speed:,.0f} lines/s\n"
-            f"⏳ ETA    •• {eta_m}m {eta_s:02d}s\n"
-            f"🔑 Key    •• {keyword or 'ALL'}\n"
-            f"🧩 Mode   •• {_mode(ctx)}\n"
-            f"{'━' * 23}"
-        )
+        text = _extract_board(pct, done, tot, hits, speed, eta,
+                              keyword, _mode(ctx))
         try:
-            await status.edit_text(text)
+            await edit_html(status, text)
         except Exception:
             pass
     results, label = await fut
@@ -517,14 +542,15 @@ async def _extract_with_progress(msg, ctx, lines, keyword, full_ln: bool, source
     elapsed = _time.time() - state["t0"]
     hits = len(results)
     try:
-        await status.edit_text(
-            f"✅ Done · {elapsed:.1f}s\n"
-            f"{'━' * 23}\n"
-            f"📄 Lines  •• {total:,}\n"
-            f"✅ Hits   •• {hits:,}\n"
-            f"🔑 Key    •• {keyword or 'ALL'}\n"
-            f"🧩 Mode   •• {_mode(ctx)}\n"
-            f"{'━' * 23}"
+        await edit_html(
+            status,
+            f"{e('ok')} <b>EXTRACTION COMPLETE</b>  ·  <i>{elapsed:.1f}s</i>\n"
+            f"{DIV}\n"
+            f"{e('chart')} <b>Lines</b>  {total:,}\n"
+            f"{e('check')} <b>Hits</b>  {hits:,}\n"
+            f"{e('key')} <b>Key</b>  <code>{esc(keyword or 'ALL')}</code>\n"
+            f"{e('settings')} <b>Mode</b>  <code>{esc(_mode(ctx))}</code>\n"
+            f"{DIV}"
         )
     except Exception:
         pass
@@ -542,13 +568,19 @@ async def _send_results(
     """Send preview + file for one keyword result set."""
     count = len(results)
     if not results:
-        await msg.reply_text(
-            f"❌ No combos found for {label} in `{source_name}`.",
-            parse_mode=ParseMode.MARKDOWN,
-        )
+        await reply_html(msg,
+            f"{e('no')} <b>No matches</b>\n"
+            f"{DIV}\n"
+            f"<b>{esc(label)}</b> wasn't found in <code>{esc(source_name)}</code>.\n"
+            f"{e('idea')} <i>Try another keyword, or pick a format in /combo_mode.</i>")
         return
 
-    await msg.reply_markdown(f"✅ {label} — `{count:,}` combos")
+    await reply_html(msg,
+        f"{e('ok')} <b>RESULTS READY</b>\n"
+        f"{DIV}\n"
+        f"🔑 <b>Keyword</b>  <code>{esc(label)}</code>\n"
+        f"{e('box')} <b>Combos</b>  <b>{count:,}</b>\n"
+        f"{e('note')} <b>Source</b>  <code>{esc(source_name)}</code>")
 
     safe    = label.strip('"@').replace(".", "_")[:30]
     outname = f"{source_name.rsplit('.', 1)[0]}_{safe}.txt"
@@ -583,6 +615,16 @@ async def reply_html(message, text, **kw):
 
 async def send_html(bot, chat_id, text, **kw):
     return await _send(lambda t, **k: bot.send_message(chat_id, t, **k), text, **kw)
+
+
+async def edit_html(message, text, **kw):
+    """Edit a message to HTML (premium emoji), stripping tags if Telegram rejects."""
+    kw.setdefault("parse_mode", ParseMode.HTML)
+    kw.setdefault("disable_web_page_preview", True)
+    try:
+        return await message.edit_text(text, **kw)
+    except BadRequest:
+        return await message.edit_text(_TG_EMOJI.sub(r"\1", text), **kw)
 
 
 # ── VIP priority: paid users never queue behind free users ───────────────────
@@ -621,18 +663,17 @@ def _access_gate(uid: int) -> str | None:
 _PLAN_EMOJI = {"3d": "⚡", "7d": "🔥", "14d": "👑"}
 
 _PLAN_FEATURES = {
-    "3d":  "3 days full access",
-    "7d":  "7 days full access",
-    "14d": "14 days full access · best value",
+    "3d":  "3 days of full access",
+    "7d":  "1 week of full access",
+    "14d": "2 weeks of full access · best value",
 }
 
 _VIP_PERKS = (
-    "♾️ Unlimited extractions & downloads\n"
-    "⚡ Priority processing — no queue\n"
-    "📦 Batch links & batch Telegram files\n"
-    "🗜️ Archive support (.zip .rar .7z)\n"
-    "🤖 Auto VIP activation on payment"
-)
+    "  ♾️  Unlimited extractions & downloads\n"
+    "  ⚡  Priority processing — no queue\n"
+    "  📦  Batch links & batch files\n"
+    "  🗜️  Archives — .zip · .rar · .7z\n"
+    "  🤖  VIP activates automatically")
 
 
 def _plans_keyboard() -> InlineKeyboardMarkup:
@@ -640,9 +681,11 @@ def _plans_keyboard() -> InlineKeyboardMarkup:
     for code, pl in plans.PLANS.items():
         em = _PLAN_EMOJI.get(code, "💎")
         rows.append([InlineKeyboardButton(
-            f"{em} {pl['label']} — ${pl['price']} 💳", callback_data=f"buy:{code}")])
-    rows.append([InlineKeyboardButton("📊 My status 📋", callback_data="status")])
-    rows.append([InlineKeyboardButton("🎁 I have a key 🔑", callback_data="havekey")])
+            f"{em}  {pl['label']} — ${pl['price']}", callback_data=f"buy:{code}")])
+    rows.append([
+        InlineKeyboardButton("📊  My status", callback_data="status"),
+        InlineKeyboardButton("🎁  Redeem key", callback_data="havekey"),
+    ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -650,24 +693,25 @@ async def send_plans(message, note: str = ""):
     note = (esc(note.replace("`", "").replace("*", "")) + "\n\n") if note else ""
     lines = [
         f"{note}"
-        f"{e('diamond')} <b>ULP PREMIUM PLANS</b> {e('fire')}",
-        f"<i>Instant VIP · pay with Litecoin · 100% automatic</i>",
-        "",
+        f"{e('diamond')} <b>ULP PREMIUM</b>",
+        "<i>Instant VIP · pay with Litecoin · activates automatically</i>",
+        DIV,
     ]
     for code, pl in plans.PLANS.items():
         em = _PLAN_EMOJI.get(code, "💎")
         lines.append(
-            f"{em} <b>{esc(pl['label'])}</b> — <b>${pl['price']}</b> "
-            f"<i>({_PLAN_FEATURES.get(code, '')})</i>"
+            f"{em}  <b>{esc(pl['label'])}</b> — <b>${pl['price']}</b>"
+            f"  <i>· {esc(_PLAN_FEATURES.get(code, ''))}</i>"
         )
     lines += [
-        "",
-        f"{e('spark')} <b>Every VIP plan includes:</b>",
+        DIV,
+        f"{e('spark')} <b>Every plan includes</b>",
         _VIP_PERKS,
-        f"{e('free')} <b>Free tier:</b> {FREE_DAILY_LIMIT} extraction/download per day.",
-        f"{e('key')} Have a key? Tap <b>🎁 I have a key</b> or use <code>/redeem KEY</code>.",
         "",
-        f"{e('cart')} <b>Pick a plan below to pay with Litecoin 👇</b>",
+        f"{e('free')} <b>Free tier</b>  ·  {FREE_DAILY_LIMIT} uses per day",
+        f"{e('key')} <b>Have a key?</b>  Tap <b>🎁 Redeem key</b> or /redeem KEY",
+        DIV,
+        f"{e('cart')} <b>Pick a plan to pay 👇</b>",
     ]
     await reply_html(message, "\n".join(lines), reply_markup=_plans_keyboard())
 
@@ -768,31 +812,39 @@ async def cmd_plan(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     st = access_status(uid)
     if st["admin"]:
         await reply_html(update.effective_message,
-            f"{e('crown')} You are an <b>admin</b> — unlimited access, no limits.")
+            card("shield", "STATUS", (
+                f"{e('crown')} <b>Administrator</b>\n"
+                f"{e('bolt')} Unlimited access · no limits")))
         return
     if st["authorised"] and not st["expires_at"]:
         await reply_html(update.effective_message,
-            f"{e('diamond')} You have <b>LIFETIME</b> VIP access {e('crown')}\n"
-            f"{e('bolt')} Unlimited · no queue · priority processing.")
+            card("diamond", "VIP · LIFETIME", (
+                f"{e('crown')} <b>LIFETIME VIP</b>\n"
+                f"{e('bolt')} Unlimited · no queue · priority processing")))
         return
     if st["authorised"] and st["expires_at"]:
         await reply_html(update.effective_message,
-            f"{e('ok')} <b>VIP active</b> — plan <b>{esc(st['plan'])}</b>\n"
-            f"{e('alarm')} Until <code>{st['expires_at'][:10]}</code> (UTC)\n"
-            f"{e('bolt')} Unlimited + no queue. Extend anytime with /buy.")
+            card("ok", "VIP ACTIVE", (
+                f"📌 <b>Plan</b>  ·  <b>{esc(st['plan'])}</b>\n"
+                f"{e('alarm')} <b>Until</b>  ·  <code>{esc(st['expires_at'][:10])}</code> UTC\n"
+                f"{e('bolt')} <i>Unlimited · no queue — extend any time with /buy</i>")))
         return
     left = free_uses_left(uid)
     await send_plans(update.effective_message,
-                     note=f"Free tier: {left}/{FREE_DAILY_LIMIT} use left today.")
+                     note=f"🆓 Free tier — {left}/{FREE_DAILY_LIMIT} uses left today.")
 
 
 def _start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💎 Plans & Pricing 💳", callback_data="goto_plans")],
-        [InlineKeyboardButton("📊 My Status 📋", callback_data="status"),
-         InlineKeyboardButton("📖 Help ❓", callback_data="goto_help")],
-        [InlineKeyboardButton("🔐 Login my Telegram", callback_data="login_start"),
-         InlineKeyboardButton("🔗 Connect (no code) 🔗", callback_data="connect_start")],
+        [InlineKeyboardButton("💎  Plans & pricing", callback_data="goto_plans")],
+        [
+            InlineKeyboardButton("📊  My status", callback_data="status"),
+            InlineKeyboardButton("📖  Help", callback_data="goto_help"),
+        ],
+        [
+            InlineKeyboardButton("🔐  Login", callback_data="login_start"),
+            InlineKeyboardButton("🔗  Connect", callback_data="connect_start"),
+        ],
     ])
 
 
@@ -804,29 +856,40 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await reply_html(update.message, gate)
         return
     kb = _start_keyboard()
+    name = esc((getattr(update.effective_user, "first_name", "") or "").strip() or "there")
     if not is_authorised(uid):
         left = free_uses_left(uid)
         await reply_html(update.message,
-            f"{e('wave')} <b>Welcome to ⚡ ULP → Combo Bot!</b> {e('rocket')}\n\n"
-            f"{e('box')} Send me a <code>.txt</code> file, an archive "
-            f"(<code>.zip .rar .7z</code>), or a direct download link — "
-            f"I'll extract <code>mail:pass</code> / <code>user:pass</code> (no @) / <code>phone:pass</code> / <code>id:pass</code> or full ULP.\n\n"
-            f"{e('free')} <b>Free tier:</b> {left}/{FREE_DAILY_LIMIT} extraction left today.\n"
-            f"{e('diamond')} Want unlimited? Check the plans below 👇",
+            f"{e('bolt')} <b>ULP → COMBO</b>\n"
+            f"{DIV}\n"
+            f"{e('wave')} <b>Hey {name}</b> — send a file and I'll do the rest.\n\n"
+            f"{e('box')} <b>SEND</b>\n"
+            f"  <code>.txt</code> dumps\n"
+            f"  <code>.zip</code> · <code>.rar</code> · <code>.7z</code> archives\n"
+            f"  direct download links\n\n"
+            f"{e('key')} <b>GET</b>\n"
+            f"  <code>user:pass</code> · <code>mail:pass</code> · <code>phone:pass</code> · <code>id:pass</code>\n"
+            f"  <code>url:user:pass</code> — full lines\n"
+            f"{DIV}\n"
+            f"{e('free')} <b>Free tier</b>  ·  {left}/{FREE_DAILY_LIMIT} uses left today\n"
+            f"{e('diamond')} <b>VIP</b>  ·  unlimited + priority + batch",
             reply_markup=kb)
         return
     st = access_status(uid)
     plan_txt = "LIFETIME 👑" if not st.get("expires_at") else f"{esc(st.get('plan') or 'VIP')} ⏳"
     await reply_html(update.message,
-        f"{e('bolt')} <b>⚡ ULP → Combo Bot</b> {e('diamond')}\n\n"
-        f"{e('crown')} <b>VIP active</b> ({plan_txt}) — unlimited.\n\n"
-        f"{e('box')} Send a <code>.txt</code>, archive (<code>.zip .rar .7z</code>), or a "
-        f"direct link.\nFormats (no url): <code>mail:pass</code> · <code>user:pass</code> (no @) · <code>phone:pass</code> · <code>id:pass</code> · ALL\nWith url: <code>url:user:pass</code>\n\n"
-        f"{e('doc')} <b>Quick commands:</b>\n"
-        f"  <code>/batch url1 ; url2</code> — batch links\n"
-        f"  <code>/batchfiles</code> — batch Telegram files\n"
-        f"  <code>/combo_mode</code> — output format\n"
-        f"  <code>/plans</code> — extend VIP · <code>/cancel</code> · <code>/help</code>",
+        f"{e('bolt')} <b>ULP → COMBO</b>\n"
+        f"{DIV}\n"
+        f"{e('wave')} <b>Welcome back, {name}</b>\n"
+        f"{e('crown')} <b>VIP</b>  ·  {plan_txt} — unlimited access\n\n"
+        f"{e('box')} <b>SEND</b>  ·  <code>.txt</code> · <code>.zip</code> · <code>.rar</code> · <code>.7z</code> · link\n"
+        f"{e('settings')} <b>FORMATS</b>  ·  /combo_mode\n"
+        f"{DIV}\n"
+        f"{e('doc')} <b>Quick commands</b>\n"
+        f"  /batch — several links at once\n"
+        f"  /batchfiles — several Telegram files\n"
+        f"  /combo_mode — output format\n"
+        f"  /plans — extend VIP  ·  /help — everything",
         reply_markup=kb)
 
 
@@ -841,45 +904,36 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
                 "🔐 Subscribe for unlimited use, or use your free daily extraction."))
         return
     text = (
-        "📖 <b>Help — ULP / Combo Bot</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "👑 VIP · unlimited extract\n"
-        "\n"
-        "📦 <b>Send</b>\n"
-        "  • .txt / .zip / .rar / .7z\n"
-        "  • direct download link\n"
-        "  • password asked if archive is locked\n"
-        "\n"
-        "⚙️ <b>Output formats</b> <code>/combo_mode</code>\n"
-        "  • mail:pass\n"
-        "  • user:pass (no @)\n"
-        "  • phone:pass\n"
-        "  • id:pass\n"
-        "  • url:user:pass (full ULP)\n"
-        "  • ALL\n"
-        "\n"
-        "📄 <b>Commands</b>\n"
-        "  /start — welcome + status\n"
-        "  /help — this message\n"
-        "  /combo_mode — pick output format\n"
-        "  /logs_ulp — full ULP from stealer/log zips\n"
-        "  /coupons — promo / coupon codes only\n"
-        "  /batch url1 ; url2 — batch download links\n"
-        "  /batchfiles — send many TG files then /done\n"
-        "  /snipe <domain> — 🎯 Smart Sniper: verify combos against the site\n"
-        "  /login — 🔐 link your Telegram account (fast large downloads)\n"
-        "  /connect — 🔗 link via an existing session string (no code / 2FA)\n"
-        "  /logout — unlink your Telegram session\n"
-        "  /done — finish batch collection\n"
-        "  /cancel — stop current job\n"
-        "  /plans — VIP plans\n"
-        "  /status — account status\n"
-        "\n"
-        "💡 Large archives supported (up to ~8 GB unpacked).\n"
+        f"{e('info')} <b>HELP</b>\n"
+        f"{DIV}\n"
+        f"{e('box')} <b>Send me</b>\n"
+        f"  <code>.txt</code> dumps · <code>.zip</code> · <code>.rar</code> · <code>.7z</code> · a direct link\n"
+        f"  locked archive → I'll ask for the password\n\n"
+        f"{e('settings')} <b>Output formats</b>  ·  /combo_mode\n"
+        f"  <code>mail:pass</code> · <code>user:pass</code> · <code>phone:pass</code> · <code>id:pass</code>\n"
+        f"  <code>url:user:pass</code> (full line) · ALL\n\n"
+        f"{e('bolt')} <b>Fast downloads</b>\n"
+        f"  /login — link your Telegram account\n"
+        f"  /connect — paste an existing session string\n"
+        f"  /logout — unlink\n\n"
+        f"{e('note')} <b>Commands</b>\n"
+        f"  /start — welcome screen\n"
+        f"  /help — this card\n"
+        f"  /combo_mode — output format\n"
+        f"  /logs_ulp — full ULP from stealer / log zips\n"
+        f"  /coupons — promo / coupon codes only\n"
+        f"  /batch <code>url1 ; url2</code> — batch links\n"
+        f"  /batchfiles → /done — batch Telegram files\n"
+        f"  /snipe <code>&lt;domain&gt;</code> — verify combos against the site\n"
+        f"  /plans — VIP plans  ·  /status — your account\n"
+        f"  /cancel — stop the current job\n"
+        f"{DIV}\n"
+        f"{e('idea')} <i>Archives up to ~8 GB unpacked are supported.</i>"
     )
     if is_admin(uid):
         text += (
-            "\n👑 <b>Admin</b>: /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump /hunt /huntc /huntlog /extract\n"
+            f"\n\n{e('crown')} <b>Admin</b>\n"
+            f"  /admin /give /revoke /ban /unban /lock /unlock /dumps /getdump /hunt /huntc /huntlog /extract"
         )
     if msg:
         try:
@@ -954,24 +1008,25 @@ _login_pending: dict[int, dict] = {}
 _connect_pending: set[int] = set()
 
 _CONNECT_SESSION_PROMPT = (
-    f"{e('link')} <b>🔗 Connect your Telegram account (session mode)</b>\n\n"
+    f"{e('link')} <b>CONNECT ACCOUNT</b>\n"
+    f"{DIV}\n"
+    f"{e('bolt')} <i>Full-speed downloads — session mode</i>\n\n"
     "Paste your <b>session string</b> below — export it from Telegram Premium "
-    "(or a chatbot manager / pyrogram export). No login code, no 2FA: "
-    "the session is validated and used directly for full-speed downloads.\n\n"
-    f"{e('info')} <i>The session stays linked to your account. "
-    "Remove it any time with /logout.</i>"
+    "(or a chatbot manager / pyrogram export).\n"
+    "No login code, no 2FA — it's validated and used directly.\n\n"
+    f"{e('info')} <i>Stays linked to your account. Remove any time with /logout.</i>"
 )
 
 _LOGIN_PHONE_PROMPT = (
-    f"{e('login')} <b>📲 Login to your Telegram account</b>\n\n"
+    f"{e('login')} <b>LOGIN ACCOUNT</b>\n"
+    f"{DIV}\n"
+    f"{e('bolt')} <i>Full-speed downloads — user session</i>\n\n"
     "Send your phone number in international format — e.g. "
     "<code>+15550101234</code>.\n\n"
     f"{e('timer')} <i>The code expires fast (~1–2 min) — send it back here right away.</i>\n"
     f"{e('lock')} <i>2FA on? After the code, send your Telegram password.</i>\n"
-    f"{e('info')} Your login stays private and only speeds up large file downloads. "
-    "Remove it any time with /logout.\n\n"
-    f"💡 <i>Already have a session string (Telegram Premium / chatbot manager)? "
-    "Use /connect instead — no codes, no 2FA.</i>"
+    f"{e('info')} <i>Private to you. Remove any time with /logout.</i>\n\n"
+    f"{e('idea')} <i>Already have a session string? Use /connect — no codes, no 2FA.</i>"
 )
 
 
@@ -2132,12 +2187,8 @@ async def cmd_coupons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_combo_mode(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     current = _mode(ctx)
-    await update.message.reply_text(
-        f"Current mode: *{'Combo Only' if current == 'combo' else 'Full Line'}*\n"
-        "Choose output format:",
-        parse_mode=ParseMode.MARKDOWN,
-        reply_markup=_kb_combo_mode(current),
-    )
+    await reply_html(update.message, _combo_mode_text(current),
+                     reply_markup=_kb_combo_mode(current))
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     task: asyncio.Task | None = ctx.user_data.get("_active_task")
@@ -2158,93 +2209,83 @@ async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_batchfiles(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/batchfiles — collect multiple Telegram files then extract all at once."""
     if not is_authorised(update.effective_user.id):
-        await send_plans(update.message, note="📂 Batch files is a subscriber feature.")
+        await send_plans(update.message, note="📂 Batch files is a VIP feature.")
         return
     if _in_batch(ctx) or _state(ctx) == S.COLLECT_FILES:
-        await update.message.reply_text(
-            "⚠️ Already collecting or processing files.\n"
-            "Use /cancel to start over."
-        )
+        await reply_html(update.message,
+            f"{e('warn')} <b>Already collecting or processing files.</b>\n"
+            f"{e('info')} <i>Use /cancel to start over.</i>")
         return
     _reset(ctx)
     _make_tmp(ctx)
     ctx.user_data["batchfiles_queue"] = []   # list of {file_id, name, size}
     _set_state(ctx, S.COLLECT_FILES)
-    await update.message.reply_markdown(
-        "📂 *Batch Files mode*\n\n"
-        "Send your files one by one (any size — up to 50 GB total).\n"
-        "When you're done, type /done to start extracting.\n\n"
-        "Use /cancel to abort."
-    )
+    await reply_html(update.message, card("box", "BATCH FILES", (
+        f"Send your files one by one — any size, up to 50 GB total.\n"
+        f"When you're done, send <code>/done</code> to start extracting.\n\n"
+        f"{e('info')} <i>/cancel aborts the batch.</i>")))
 
 
 async def cmd_done(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/done — finish collecting files and ask for keyword."""
     if _state(ctx) != S.COLLECT_FILES:
-        await update.message.reply_text(
-            "ℹ️ Use /done after /batchfiles to start processing collected files."
-        )
+        await reply_html(update.message,
+            f"{e('info')} <i>Use /done after /batchfiles to start processing the collected files.</i>")
         return
     queue = ctx.user_data.get("batchfiles_queue", [])
     if not queue:
-        await update.message.reply_text(
-            "⚠️ No files collected yet. Send at least one file first."
-        )
+        await reply_html(update.message,
+            f"{e('warn')} <b>No files collected yet.</b>  Send at least one file first.")
         return
     total_mb = sum(f["size"] for f in queue) / 1_048_576
     _set_state(ctx, S.WAIT_KEYWORD)
     ctx.user_data["batchfiles_mode"] = True
-    await update.message.reply_markdown(
-        f"✅ *{len(queue)} file(s) collected* — `{total_mb:.0f} MB` total\n\n"
-        "🌐 *Which keyword do you want to extract from all files?*\n"
-        "_Type now:_\n\n"
-        "`netflix` · `gmail.com` · `netflix, spotify`"
-    )
+    await reply_html(update.message, card("check", "FILES READY", (
+        f"{e('box')} <b>{len(queue)} file(s)</b>  ·  <code>{total_mb:.0f} MB</code>\n\n"
+        f"{e('search')} <b>Which keyword should I extract from all files?</b>\n"
+        f"<i>Type it now — e.g.</i>\n\n"
+        f"<code>netflix</code> · <code>gmail.com</code> · <code>netflix, spotify</code>")))
 
 
 async def cmd_batch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Handle /batch url1 ; url2 ; url3 — download and process sequentially."""
     if not is_authorised(update.effective_user.id):
-        await send_plans(update.message, note="📋 Batch links is a subscriber feature.")
+        await send_plans(update.message, note="📋 Batch links is a VIP feature.")
         return
     text = update.message.text or ""
     # Strip the command prefix (/batch or /batch@botname)
     parts = text.split(None, 1)
     if len(parts) < 2 or not parts[1].strip():
-        await update.message.reply_markdown(
-            "⚠️ Usage: `/batch url1 ; url2 ; url3`\n"
-            "Provide at least 2 URLs separated by `;`."
-        )
+        await reply_html(update.message,
+            f"{e('warn')} <b>Usage</b>  ·  <code>/batch url1 ; url2 ; url3</code>\n"
+            f"{e('info')} <i>Give at least 2 URLs separated by <code>;</code>.</i>")
         return
 
     raw_urls = [u.strip() for u in parts[1].split(";") if u.strip()]
     urls = [u for u in raw_urls if u.startswith(("http://", "https://"))]
 
     if len(urls) < 2:
-        await update.message.reply_markdown(
-            "⚠️ Please provide at least *2* valid HTTP/HTTPS URLs separated by `;`.\n"
-            "For a single link just send it directly."
-        )
+        await reply_html(update.message,
+            f"{e('warn')} <b>Need at least 2 valid links.</b>\n"
+            f"{e('info')} <i>Separate them with <code>;</code> — or send a single link directly.</i>")
         return
 
     if _in_batch(ctx):
         current  = ctx.user_data.get("batch_current", 1)
         total_ex = ctx.user_data.get("batch_total", "?")
-        await update.message.reply_text(
-            f"⚠️ A batch is already running (file {current}/{total_ex}).\n"
-            "Use /cancel to stop it before starting a new one."
-        )
+        await reply_html(update.message,
+            f"{e('warn')} <b>A batch is already running</b>  ·  <i>file {current}/{total_ex}</i>\n"
+            f"{e('info')} <i>Use /cancel to stop it before starting a new one.</i>")
         return
 
     _reset(ctx)
     ctx.user_data["batch_urls_pending"] = urls
     _set_state(ctx, S.WAIT_KEYWORD)
-    await update.message.reply_markdown(
-        f"📋 *{len(urls)} links queued.*\n\n"
-        "🌐 *Which domain or keyword do you want to extract from all files?*\n"
-        "_Type it now — I'll download and extract each file automatically:_\n\n"
-        "`netflix` · `gmail.com` · `netflix, spotify`"
-    )
+    await reply_html(update.message, card("list", "LINKS QUEUED", (
+        f"{e('link')} <b>{len(urls)} links</b> ready to download\n\n"
+        f"{e('search')} <b>Which keyword should I extract?</b>\n"
+        f"<i>Type it now — each file is downloaded and extracted automatically:</i>\n\n"
+        f"<code>netflix</code> · <code>gmail.com</code> · <code>netflix, spotify</code>")))
 
 
 # ── File / Link received ──────────────────────────────────────────────────────
@@ -2259,9 +2300,10 @@ async def _handle_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE,
     if is_archive(file_name):
         ctx.user_data["source"] = "archive"
         size_mb = file_size / 1_048_576
-        await update.effective_message.reply_text(
-            f"📦 *{file_name}*  ({size_mb:.1f} MB)\n\nIs the archive password protected?",
-            parse_mode=ParseMode.MARKDOWN,
+        await reply_html(update.effective_message,
+            f"{e('box')} <b>{esc(file_name)}</b>  ·  <code>{size_mb:.1f} MB</code>\n"
+            f"{DIV}\n"
+            f"{e('lock')} <b>Is this archive password protected?</b>",
             reply_markup=_kb_password(),
         )
     else:
@@ -2307,28 +2349,29 @@ async def _show_domain_menu(msg, ctx: ContextTypes.DEFAULT_TYPE,
 
     batch_label = ""
     if batch_info:
-        batch_label = f" _{batch_info['current']}/{batch_info['total']}_"
+        batch_label = f"  ·  <i>file {batch_info['current']}/{batch_info['total']}</i>"
 
-    fsize_str = ""
     fsize = ctx.user_data.get("pending_tg_size") or (
         os.path.getsize(ctx.user_data["file_path"])
-        if ctx.user_data.get("file_path") and os.path.exists(ctx.user_data.get("file_path",""))
+        if ctx.user_data.get("file_path") and os.path.exists(ctx.user_data.get("file_path", ""))
         else 0
     )
-    if fsize:
-        fsize_str = f"  📏 `{fsize/1_048_576:.0f} MB`"
+    size_str = f"{fsize / 1_048_576:.0f} MB" if fsize else ""
 
-    stats_line = _sys_stats()
     header = (
-        f"✅ *{file_name}*{batch_label}{fsize_str}\n"
-        f"📊 `{s['total']:,}` lines · `{s['combos']:,}` combos · `{s['unique']:,}` unique\n"
-        f"🔍 Format: `{s['format']}`\n"
-        + (f"`{stats_line}`\n" if stats_line else "") +
-        f"\n✏️ Type a keyword to extract — e.g. `netflix` · `gmail.com`"
+        f"{e('ok')} <b>{esc(file_name)}</b>{batch_label}\n"
+        f"{DIV}\n"
+        f"{e('chart')} <b>Lines</b>   {s['total']:,}\n"
+        f"{e('box')} <b>Combos</b>  {s['combos']:,}\n"
+        f"{e('diamond')} <b>Unique</b>  {s['unique']:,}\n"
+        f"{e('search')} <b>Format</b>  <code>{esc(s['format'])}</code>\n"
+        + (f"{e('note')} <b>Size</b>    <code>{size_str}</code>\n" if size_str else "")
+        + f"{DIV}\n"
+        f"{e('idea')} <i>Type a keyword — e.g.</i> <code>netflix</code> · <code>gmail.com</code>"
     )
 
     kb = _kb_domains(top, batch_info=batch_info)
-    await msg.reply_markdown(header, reply_markup=kb)
+    await reply_html(msg, header, reply_markup=kb)
 
 
 # ── Smart Sniper ─────────────────────────────────────────────────────────────
@@ -2928,7 +2971,7 @@ async def _do_download(msg, ctx: ContextTypes.DEFAULT_TYPE, url: str):
     async def on_mode(label: str):
         _cur_mode[0] = label
         try:
-            await status.edit_text(f"⏳ Downloading ({label})…")
+            await status.edit_text(f"⚡ Downloading…  ·  {label}")
         except Exception:
             pass
 
@@ -3027,13 +3070,14 @@ async def _download_and_show_batch_file(msg, ctx: ContextTypes.DEFAULT_TYPE, url
     _worker_count = [0]   # updated each progress tick; 0 = single-stream
     _cur_mode     = [""]  # mode label captured from on_mode; empty until known
     status_msg    = await msg.reply_text(
-        f"⏳ [{current}/{total}] Downloading…"
+        f"⏳ Downloading…  ·  [{current}/{total}]"
     )
 
     async def on_mode(label: str):
         _cur_mode[0] = label
         try:
-            await status_msg.edit_text(f"⏳ [{current}/{total}] Downloading ({label})…")
+            await status_msg.edit_text(
+                f"⚡ Downloading  ·  [{current}/{total}]\n{label}")
         except Exception:
             pass
 
@@ -3046,7 +3090,7 @@ async def _download_and_show_batch_file(msg, ctx: ContextTypes.DEFAULT_TYPE, url
         last_update[0] = now
         bar_txt = _progress_text(done, tot, _start, _prev, worker_speeds, worker_statuses,
                                  mode_label=_cur_mode[0])
-        txt = f"[{current}/{total}] " + bar_txt
+        txt = f"⚡ Downloading  ·  [{current}/{total}]\n{bar_txt}"
         try:
             await status_msg.edit_text(txt)
         except RetryAfter:
@@ -3074,10 +3118,11 @@ async def _download_and_show_batch_file(msg, ctx: ContextTypes.DEFAULT_TYPE, url
     )
     await asyncio.sleep(DONE_BAR_PAUSE)
 
-    summary = f"✅ [{current}/{total}] Downloaded: `{fname}`  ({_fmt_size(fsize)}) — {_eta_str(elapsed)} at {_fmt_speed(speed)}"
-    if _worker_count[0] > 1:
-        summary += f" using {_worker_count[0]} workers"
-    await status_msg.edit_text(summary, parse_mode=ParseMode.MARKDOWN)
+    await status_msg.edit_text(
+        f"✅ Downloaded  ·  [{current}/{total}] {fname}\n"
+        f"📦 {_fmt_size(fsize)}  ·  ⚡ {_fmt_speed(speed)}  ·  {_eta_str(elapsed)}"
+        + (f"  ·  {_worker_count[0]} workers" if _worker_count[0] > 1 else "")
+    )
 
     ctx.user_data["file_path"] = fpath
     ctx.user_data["file_name"] = fname
@@ -3132,20 +3177,24 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     # ── combo mode toggle ──────────────────────────────────────────────────
     if data.startswith("mode_"):
         mode_map = {
-            "mode_combo": ("combo", "any login:pass"),
-            "mode_full": ("full", "url:user:pass"),
-            "mode_mail_pass": ("mail_pass", "mail:pass"),
-            "mode_user_pass": ("user_pass", "user:pass (no @)"),
-            "mode_id_pass": ("id_pass", "id:pass"),
-            "mode_phone_pass": ("phone_pass", "phone:pass"),
-            "mode_all": ("all", "ALL without url"),
+            "mode_combo":      "combo",
+            "mode_full":       "full",
+            "mode_mail_pass":  "mail_pass",
+            "mode_user_pass":  "user_pass",
+            "mode_id_pass":    "id_pass",
+            "mode_phone_pass": "phone_pass",
+            "mode_all":        "all",
         }
-        mode_key, mode_name = mode_map.get(data, ("combo", "any login:pass"))
+        mode_key = mode_map.get(data, "combo")
         ctx.user_data["combo_mode"] = mode_key
-        await q.edit_message_text(
-            f"✅ Output mode set to: *{mode_name}*",
-            parse_mode=ParseMode.MARKDOWN,
-        )
+        try:
+            await edit_html(
+                q.message,
+                _combo_mode_text(mode_key),
+                reply_markup=_kb_combo_mode(mode_key),
+            )
+        except Exception:
+            pass
         return
 
     # ── archive password ───────────────────────────────────────────────────
@@ -3792,7 +3841,7 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
 
         # Show status immediately — no silent wait during MTProto handshake
         status_msg = await msg.reply_text(
-            f"⏳ Connecting…  {tg_name} ({tg_size/1_048_576:.0f} MB)"
+            f"⏳ Connecting…  ·  {tg_name}  ({tg_size/1_048_576:.0f} MB)"
         )
         last_upd             = [0]
         _prev                = [0, _time.monotonic()]
@@ -3808,7 +3857,8 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
             _tg_mode[0] = label
             try:
                 await status_msg.edit_text(
-                    f"⏳ Downloading ({label})…  {tg_name} ({tg_size/1_048_576:.0f} MB)"
+                    f"⚡ Downloading  ·  {tg_name}  ({tg_size/1_048_576:.0f} MB)\n"
+                    f"{label}"
                 )
             except Exception:
                 pass
@@ -3827,13 +3877,13 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
                 return
             last_upd[0] = now
             try:
-                prog = _progress_text(done, total, _start, _prev, mode_label=_tg_mode[0] or "", chunk_speed=_latest_chunk_speed[0])
-                if _tg_mode[0]:
-                    prog = (
-                        f"⏳ Downloading ({_tg_mode[0]})…  {tg_name}"
-                        f" ({tg_size/1_048_576:.0f} MB)\n" + prog
-                    )
-                await status_msg.edit_text(prog)
+                prog = _progress_text(done, total, _start, _prev,
+                                      mode_label=_tg_mode[0] or "",
+                                      chunk_speed=_latest_chunk_speed[0])
+                head = (f"⚡ Downloading  ·  {tg_name}  ({tg_size/1_048_576:.0f} MB)"
+                        if _tg_mode[0] else
+                        f"⏳ Connecting…  ·  {tg_name}  ({tg_size/1_048_576:.0f} MB)")
+                await status_msg.edit_text(head + "\n" + prog)
             except Exception:
                 pass
 
@@ -3862,7 +3912,7 @@ async def _process_keywords(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text
             ctx.user_data.pop("_active_task", None)
 
         actual = os.path.getsize(fpath)
-        await status_msg.edit_text(f"✅ Downloaded: {tg_name}  ({actual/1_048_576:.1f} MB)")
+        await status_msg.edit_text(f"✅ Downloaded  ·  {tg_name}  ({actual/1_048_576:.1f} MB)")
 
         if is_archive(tg_name):
             ctx.user_data["file_name"]    = tg_name
@@ -4037,7 +4087,7 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         fpath = os.path.join(tmp, f"{idx}_{fname}")
 
         status_msg = await msg.reply_text(
-            f"⏳ [{idx}/{total}] Connecting…  {fname} ({fsize/1_048_576:.0f} MB)"
+            f"⏳ Connecting…  ·  [{idx}/{total}] {fname}  ({fsize/1_048_576:.0f} MB)"
         )
         last_upd = [0]
         _prev    = [0, _time.monotonic()]
@@ -4049,7 +4099,8 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
             _ml[0] = label
             try:
                 await _sm.edit_text(
-                    f"⏳ [{_i}/{_t}] Downloading ({label})…  {_fn} ({_fs/1_048_576:.0f} MB)"
+                    f"⚡ Downloading  ·  [{_i}/{_t}] {_fn}  ({_fs/1_048_576:.0f} MB)\n"
+                    f"{label}"
                 )
             except Exception:
                 pass
@@ -4059,8 +4110,9 @@ async def _process_batchfiles_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
             if now - last_upd[0] < PROGRESS_UPDATE_INTERVAL:
                 return
             last_upd[0] = now
-            mode_part = f" ({_ml[0]})" if _ml[0] else ""
-            txt = f"[{_i}/{_t}] {_fn}{mode_part}\n" + _progress_text(done, total_b, _start, _prev, mode_label=_ml[0] or "")
+            head = f"⚡ Downloading  ·  [{_i}/{_t}] {_fn}"
+            txt = head + "\n" + _progress_text(done, total_b, _start, _prev,
+                                                mode_label=_ml[0] or "")
             try:
                 await _sm.edit_text(txt)
             except Exception:
@@ -4200,9 +4252,11 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
     merged: dict[str, dict] = {kw: {"seen": set(), "results": [], "label": kw} for kw in keywords}
 
     # ONE message created here — everything below only edits it
-    status_msg = await msg.reply_markdown(
-        f"⚙️ Processing *{total}* link(s) for: `{', '.join(keywords)}`\n"
-        "_Downloading & extracting — combined results sent at the end…_"
+    status_msg = await reply_html(
+        msg,
+        card("settings", "BATCH DOWNLOAD", (
+            f"🔗 <b>{total} link(s)</b>  ·  key <code>{esc(', '.join(keywords))}</code>\n"
+            f"{e('hourglass')} <i>Downloading &amp; extracting — combined results sent at the end…</i>"))
     )
 
     for idx, url in enumerate(urls, 1):
@@ -4210,7 +4264,7 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         ctx.user_data["batch_total"]   = total
 
         try:
-            await status_msg.edit_text(f"⏳ [{idx}/{total}] Downloading…")
+            await status_msg.edit_text(f"⏳ Downloading…  ·  [{idx}/{total}]")
         except Exception:
             pass
 
@@ -4223,7 +4277,8 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
         async def _on_mode(label: str, _idx=idx):
             _cur_mode[0] = label
             try:
-                await status_msg.edit_text(f"⏳ [{_idx}/{total}] Downloading ({label})…")
+                await status_msg.edit_text(
+                    f"⚡ Downloading  ·  [{_idx}/{total}]\n{label}")
             except Exception:
                 pass
 
@@ -4235,7 +4290,8 @@ async def _process_batch_urls_queue(msg, ctx: ContextTypes.DEFAULT_TYPE, keyword
             bar = _progress_text(done, tot, _start, _prev, worker_speeds, worker_statuses,
                                  mode_label=_cur_mode[0])
             try:
-                await status_msg.edit_text(f"[{_idx}/{total}] {bar}")
+                await status_msg.edit_text(
+                    f"⚡ Downloading  ·  [{_idx}/{total}]\n{bar}")
             except Exception:
                 pass
 

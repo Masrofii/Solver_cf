@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1317,6 +1318,150 @@ class PoolPrimaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [None], "primary uses the shared user client")
         self.assertIsNone(td._pool_clients.get(td._session_key("P")),
                           "no second pool-side client for the same session")
+
+
+class DownloadFastPathTests(unittest.IsolatedAsyncioTestCase):
+    """The ⚡ fast path fetches the bot-forwarded message with the USER client
+    (`get_messages`) and downloads it with the user session — no
+    forward-to-Saved-Messages step (that extra forward used to fail and drop
+    every download to the ~9 MB/s bot-client fallback)."""
+
+    def setUp(self):
+        self.td = _import_tg_downloader()
+        td = self.td
+        self._saved = {
+            "acquire": td._acquire_pool,
+            "release": td._release_pool,
+            "bot": td._get_bot_client,
+            "username": td._BOT_USERNAME,
+            "id": td._BOT_ID,
+            "attempts": td._FAST_FETCH_ATTEMPTS,
+            "delay": td._FAST_FETCH_DELAY,
+        }
+        td._BOT_USERNAME = "TestBot"
+        td._BOT_ID = 123456
+        td._FAST_FETCH_ATTEMPTS = 2
+        td._FAST_FETCH_DELAY = 0.0
+
+    def tearDown(self):
+        td = self.td
+        td._acquire_pool = self._saved["acquire"]
+        td._release_pool = self._saved["release"]
+        td._get_bot_client = self._saved["bot"]
+        td._BOT_USERNAME = self._saved["username"]
+        td._BOT_ID = self._saved["id"]
+        td._FAST_FETCH_ATTEMPTS = self._saved["attempts"]
+        td._FAST_FETCH_DELAY = self._saved["delay"]
+
+    async def test_fast_path_fetches_bot_chat_message(self):
+        td = self.td
+        tmp = tempfile.mkdtemp(prefix="fastpath_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        dest = os.path.join(tmp, "out.bin")
+        seen = {"get": [], "deleted": [], "labels": [], "released": []}
+
+        class FakeMsg:
+            empty = False
+            id = 777
+
+        class FakeBotCl:
+            async def forward_messages(self, chat_id=None, from_chat_id=None,
+                                       message_ids=None):
+                seen["forward"] = (chat_id, from_chat_id, message_ids)
+                return FakeMsg()
+
+        class FakeUserCl:
+            async def get_messages(self, peer, msg_id):
+                seen["get"].append((peer, msg_id))
+                if peer == "TestBot":
+                    raise RuntimeError("PeerIdInvalid")
+                return FakeMsg()
+
+            async def download_media(self, msg, file_name=None, progress=None):
+                with open(file_name, "wb") as f:
+                    f.write(b"x" * 4096)
+                seen["download"] = (msg.id, file_name)
+                return file_name
+
+            async def delete_messages(self, peer, ids):
+                seen["deleted"].append((peer, list(ids)))
+
+        async def fake_acquire():
+            return FakeUserCl(), 8319534224, "k1"
+
+        def fake_release(key):
+            seen["released"].append(key)
+
+        async def fake_bot():
+            return FakeBotCl()
+
+        td._acquire_pool = fake_acquire
+        td._release_pool = fake_release
+        td._get_bot_client = fake_bot
+
+        async def mode_cb(label):
+            seen["labels"].append(label)
+
+        result = await td.download_tg_file(
+            "FILEID", dest, None, chat_id=42, message_id=55, mode_cb=mode_cb)
+        self.assertEqual(result, dest)
+        self.assertEqual(os.path.getsize(dest), 4096)
+        self.assertEqual(seen["forward"], (8319534224, 42, 55),
+                         "bot forwards into the downloader's own chat")
+        self.assertEqual(seen["get"], [("TestBot", 777), (123456, 777)],
+                         "@username tried first, numeric bot id fallback")
+        self.assertEqual(seen["labels"], ["user session ⚡"])
+        self.assertEqual(seen["released"], ["k1"])
+        self.assertEqual(seen["deleted"], [(123456, [777])],
+                         "forwarded copy cleaned up from the user↔bot chat")
+
+    async def test_fast_path_gives_up_then_bot_fallback(self):
+        td = self.td
+        tmp = tempfile.mkdtemp(prefix="fastpath_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        dest = os.path.join(tmp, "out.bin")
+        seen = {"labels": [], "bot_download": 0}
+
+        class FakeMsg:
+            empty = False
+            id = 777
+
+        class FakeBotCl:
+            async def forward_messages(self, chat_id=None, from_chat_id=None,
+                                       message_ids=None):
+                return FakeMsg()
+
+            async def get_messages(self, chat_id, message_id):
+                return FakeMsg()
+
+            async def download_media(self, msg, file_name=None, progress=None):
+                seen["bot_download"] += 1
+                with open(file_name, "wb") as f:
+                    f.write(b"x" * 4096)
+                return file_name
+
+        class FakeUserCl:
+            async def get_messages(self, peer, msg_id):
+                raise RuntimeError("PeerIdInvalid")
+
+        async def fake_acquire():
+            return FakeUserCl(), 8319534224, "k1"
+
+        async def fake_bot():
+            return FakeBotCl()
+
+        td._acquire_pool = fake_acquire
+        td._release_pool = lambda key: None
+        td._get_bot_client = fake_bot
+
+        async def mode_cb(label):
+            seen["labels"].append(label)
+
+        result = await td.download_tg_file(
+            "FILEID", dest, None, chat_id=42, message_id=55, mode_cb=mode_cb)
+        self.assertEqual(result, dest)
+        self.assertEqual(seen["bot_download"], 1, "bot client fallback used")
+        self.assertEqual(seen["labels"][-1], "bot client (user fetch failed)")
 
 
 if __name__ == "__main__":

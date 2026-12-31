@@ -76,11 +76,24 @@ _USER_SESSION = _pool_sessions[0] if _pool_sessions else ""
 _BOT_ID       = int(_BOT_TOKEN.split(":")[0])
 _BOT_USERNAME: str = ""   # set at startup via set_bot_username()
 _USER_SESSION_UID: int = 0   # resolved at startup — user session's own user ID
+_FAST_FETCH_ATTEMPTS = 4      # user-session fetch retries after the bot forward
+_FAST_FETCH_DELAY    = 1.5    # seconds between retries (message propagation)
 
 
 def set_bot_username(username: str):
     global _BOT_USERNAME
     _BOT_USERNAME = username.lstrip("@")
+
+
+def _bot_peers() -> list:
+    """Peers the user client can use to resolve the bot.  @username comes
+    first: ResolveUsername works with the empty peer cache of an in-memory
+    session, while the bare numeric id needs `users.GetUsers` luck."""
+    out = []
+    if _BOT_USERNAME:
+        out.append(_BOT_USERNAME)
+    out.append(_BOT_ID)
+    return out
 
 _bot_client:  Client | None = None
 _user_client: Client | None = None
@@ -353,77 +366,66 @@ async def download_tg_file(
                 fwd_msg = fwd[0] if isinstance(fwd, (list, tuple)) else fwd
                 if fwd_msg and not getattr(fwd_msg, "empty", False):
                     fwd_id = fwd_msg.id
-                    logger.info("Forward OK → fwd_id=%d, re-fetching via user session ⚡", fwd_id)
+                    logger.info("Forward OK → fwd_id=%d, fetching via user session ⚡", fwd_id)
                     # IMPORTANT: fwd_msg came from the BOT client — its file_reference is
-                    # tied to the bot session.  We must fetch the same message from the
-                    # USER CLIENT so we get a fresh file_reference valid for user-session DL.
-                    # The forwarded message is now in the user session's private chat with the
-                    # bot, so get_chat_history (uses GetHistory with peer) will find it.
-                    # Wait for Telegram to propagate the forwarded message to the
-                    # user session's private chat with the bot.
-                    await asyncio.sleep(2.0)
-                    # Now have the USER SESSION copy that message to its own Saved
-                    # Messages.  The returned Message object carries a file_reference
-                    # that is valid for the user-session client — no get_chat_history
-                    # needed, no stale file_reference from the bot session.
-                    user_saved_msg = None
-                    bot_peer = _BOT_ID
-                    for _attempt in range(3):
-                        try:
-                            saved = await user_cl.forward_messages(
-                                chat_id=dl_uid,   # the downloader's own Saved Messages
-                                from_chat_id=bot_peer,
-                                message_ids=[fwd_id],
-                            )
-                            cand = saved[0] if isinstance(saved, (list, tuple)) else saved
+                    # tied to the bot session.  We fetch the same message with the USER
+                    # CLIENT (`get_messages`), which returns a Message whose
+                    # file_reference is valid for user-session downloads.
+                    # The forwarded message sits in the downloader account's own
+                    # private chat with the bot, so no copy to Saved Messages is
+                    # needed — that extra forward was the step that kept failing
+                    # and forced the slow bot-client fallback.
+                    # Resolve the bot by @username: the in-memory session has no
+                    # peer cache for the numeric bot id.
+                    user_msg = None
+                    msg_peer = _BOT_ID
+                    last_err = None
+                    for _attempt in range(_FAST_FETCH_ATTEMPTS):
+                        for _peer in _bot_peers():
+                            try:
+                                cand = await user_cl.get_messages(_peer, fwd_id)
+                            except Exception as e:
+                                last_err = e
+                                continue
+                            if isinstance(cand, (list, tuple)):
+                                cand = cand[0] if cand else None
                             if cand and not getattr(cand, "empty", False):
-                                user_saved_msg = cand
+                                user_msg = cand
+                                msg_peer = _peer
                                 break
-                        except Exception as e:
-                            logger.warning("User session forward-to-saved attempt %d failed: %s",
-                                         _attempt + 1, e)
-                        if _attempt < 2:
-                            await asyncio.sleep(2.0)   # propagation / flood-wait backoff
-                        logger.info("User session saved-msgs copy attempt %d: %s",
-                                    _attempt + 1,
-                                    "OK id=%s" % getattr(user_saved_msg, "id", "?")
-                                    if user_saved_msg else "empty")
+                        if user_msg is not None:
+                            break
+                        if _attempt < _FAST_FETCH_ATTEMPTS - 1:
+                            await asyncio.sleep(_FAST_FETCH_DELAY)
 
-                    if user_saved_msg and not getattr(user_saved_msg, "empty", False):
+                    if user_msg is not None:
                         await _notify_mode("user session ⚡")
                         tmp_fwdu = dest_path + ".ufwdu"
                         result = await user_cl.download_media(
-                            user_saved_msg,
+                            user_msg,
                             file_name=tmp_fwdu,
                             progress=_prog if progress_cb else None,
                         )
                         sz = os.path.getsize(result) if (result and os.path.exists(result)) else 0
-                        logger.info("User session (saved-fwd) → size=%d bytes", sz)
-                        # Clean up forwarded messages from user session
+                        logger.info("User session (bot-chat fetch) → size=%d bytes", sz)
+                        # Clean up the forwarded copy in the user↔bot chat
                         try:
-                            # fwd_id is in the bot private chat
-                            await user_cl.delete_messages(bot_peer, [fwd_id])
-                        except Exception:
-                            pass
-                        try:
-                            # user_saved_msg.id is in the downloader's Saved Messages
-                            await user_cl.delete_messages(
-                                dl_uid, [user_saved_msg.id]
-                            )
+                            await user_cl.delete_messages(msg_peer, [fwd_id])
                         except Exception:
                             pass
                         if result and sz > 1024:
                             os.replace(result, dest_path)
-                            logger.info("Downloaded via user session ⚡ (double-forward)")
+                            logger.info("Downloaded via user session ⚡ (bot-chat fetch)")
                             _release_pool(release_key)
                             return dest_path
                         if result and os.path.exists(result):
                             os.remove(result)
-                        fast_fail = "saved dl empty"
-                        logger.warning("User session double-forward download empty (size=%d)", sz)
+                        fast_fail = "user dl empty"
+                        logger.warning("User session fast download empty (size=%d)", sz)
                     else:
-                        fast_fail = "saved copy failed"
-                        logger.warning("User session saved-msgs copy failed or empty")
+                        fast_fail = "user fetch failed"
+                        logger.warning("User session could not fetch forwarded msg %d (%s)",
+                                       fwd_id, last_err)
                 else:
                     fast_fail = "fwd empty"
                     logger.warning("forward_messages returned empty/None")
